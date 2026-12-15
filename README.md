@@ -30,3 +30,5 @@ In `flake.nix`, set `name` to the guest name, review `system.stateVersion`, and 
 Run `nix flake lock` in the guest checkout and keep that lockfile under version control. The guest imports the shared modules and deployment launcher from its pinned baseline; it does not need copies of the baseline’s `modules/` or `scripts/` directories.
 
 Follow the [guest README](templates/proxmox-lxc/README.md) to build the bootstrap image, create the CT, deploy subsequent generations, and optionally enroll it for password SSH.
+
+The guest guide also covers [optional Quadlet apps and LAN HTTPS](templates/proxmox-lxc/README.md#6-optional-quadlet-apps-and-lan-https).

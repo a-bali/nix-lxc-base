@@ -1,0 +1,207 @@
+{ config, lib, pkgs, ... }:
+let
+  inherit (lib) mkDefault mkIf mkOption types;
+  cfg = config.machineBase.containers;
+  labelPattern = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
+  isLabel = name: builtins.match labelPattern name != null;
+  shortHash = name: builtins.substring 0 10 (builtins.hashString "sha256" name);
+  bridge = name: "lc${shortHash name}";
+  privateNet = name: "private-${name}";
+  appNetworks = name: app:
+    let configured = app.quadlet.containerConfig.networks or [ ];
+    in if configured == [ ] then [ (privateNet name) ] else configured;
+  isHost = app: (app.quadlet.containerConfig.networks or [ ]) == [ "host" ];
+  private = lib.filterAttrs (_: app: (app.quadlet.containerConfig.networks or [ ]) == [ ]) cfg.apps;
+  bridges = lib.mapAttrs' (name: _: lib.nameValuePair (privateNet name) false) private
+    // lib.mapAttrs (_: _: true) cfg.networks;
+  proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
+  backendPort = name: app: if isHost app then app.proxy.port else
+    20000 + lib.mod (lib.fromHexString (shortHash name)) 20000;
+  routeLabel = name: app: if app.proxy.name == null then name else app.proxy.name;
+  routeLabels = lib.mapAttrsToList routeLabel proxied;
+  # A single explicit IPv4 mapping per entry; advanced Podman syntax can use raw Quadlets.
+  parsePublish = value: builtins.match
+    "([0-9]{1,3}(\\.[0-9]{1,3}){3}):([1-9][0-9]{0,4}):([1-9][0-9]{0,4})(/(tcp|udp|sctp))?" value;
+  publications = app: map parsePublish (app.quadlet.containerConfig.publishPorts or [ ]);
+  validPublish = m: m != null
+    && lib.all (part: builtins.match "0|[1-9][0-9]{0,2}" part != null && lib.toInt part <= 255)
+      (lib.splitString "." (builtins.elemAt m 0))
+    && lib.toInt (builtins.elemAt m 2) <= 65535
+    && lib.toInt (builtins.elemAt m 3) <= 65535;
+  # Conservative: reserve TCP numbers regardless of bind address.
+  tcpPorts = lib.mapAttrsToList backendPort proxied ++ lib.concatMap
+    (app: map (m: lib.toInt (builtins.elemAt m 2))
+      (builtins.filter (m: validPublish m && builtins.elem (builtins.elemAt m 5) [ null "tcp" ]) (publications app)))
+    (lib.attrValues cfg.apps) ++ [ 80 443 ] ++ config.services.openssh.ports;
+  forwardRules = lib.concatStrings (lib.mapAttrsToList (name: shared: ''
+    iifname "${bridge name}" oifname "${cfg.uplink}" accept
+    ${lib.optionalString shared ''iifname "${bridge name}" oifname "${bridge name}" accept''}
+  '') bridges);
+  # Preserve native nested Quadlet definitions; network names are the one convenience rewrite.
+  mkContainer = name: app:
+    let
+      raw = app.quadlet;
+      cc = raw.containerConfig or { };
+      nets = appNetworks name app;
+      onBridge = !(builtins.elem nets [ [ "host" ] [ "none" ] ]);
+      managed = app.state.mount != null;
+      stateDir = "/var/lib/${name}";
+      unit = raw.unitConfig or { };
+      service = raw.serviceConfig or { };
+      prepareState = pkgs.writeShellScript "${name}-prepare-state" ''
+        dir=${lib.escapeShellArg stateDir}
+        if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+          echo "Expected a real directory at $dir" >&2
+          exit 1
+        fi
+        if [ ! -d "$dir" ]; then
+          ${pkgs.coreutils}/bin/install -d -m 0700 \
+            -o ${lib.escapeShellArg app.state.owner} -g ${lib.escapeShellArg app.state.group} -- "$dir"
+        fi
+      '';
+    in raw // {
+      unitConfig = unit // lib.optionalAttrs managed {
+        RequiresMountsFor = lib.concatStringsSep " " (lib.toList (unit.RequiresMountsFor or [ ]) ++ [ stateDir ]);
+      };
+      containerConfig = cc // {
+        pull = cc.pull or (mkDefault "missing");
+        noNewPrivileges = cc.noNewPrivileges or (mkDefault true);
+        networks = map (net: if builtins.hasAttr net bridges then
+          config.virtualisation.quadlet.networks.${net}.ref else net) nets;
+        networkAliases = lib.unique ((cc.networkAliases or [ ]) ++ lib.optional onBridge name);
+      } // lib.optionalAttrs managed {
+        volumes = (cc.volumes or [ ]) ++ [ "${stateDir}:${app.state.mount}:rw,nocopy" ];
+      } // {
+        publishPorts = (cc.publishPorts or [ ]) ++ lib.optional (app.proxy.port != null && onBridge)
+          "127.0.0.1:${toString (backendPort name app)}:${toString app.proxy.port}/tcp";
+      };
+      serviceConfig = {
+        Restart = mkDefault "on-failure";
+        RestartSec = mkDefault "10s";
+        TimeoutStartSec = mkDefault "15min";
+      } // service // lib.optionalAttrs managed {
+        ExecStartPre = [ "${prepareState}" ] ++ lib.toList (service.ExecStartPre or [ ]);
+      };
+    };
+in
+{
+  options.machineBase.containers = {
+    enable = lib.mkEnableOption "rootful Quadlet apps with optional Caddy ingress";
+    uplink = mkOption {
+      type = types.strMatching "[A-Za-z0-9_.-]{1,15}";
+      default = "eth0";
+      description = "Guest interface through which container bridges may initiate forwarded connections.";
+    };
+    networks = mkOption {
+      type = types.attrsOf (types.submodule { });
+      default = { };
+      description = "Named shared Podman bridges with DNS aliases and outbound connectivity.";
+    };
+    apps = mkOption {
+      default = { };
+      type = types.attrsOf (types.submodule {
+        options = {
+          quadlet = mkOption {
+            type = types.attrsOf types.anything;
+            description = "Native quadlet-nix container object. Network names may reference declared shared bridges, or be host or none.";
+          };
+          state = {
+            mount = mkOption {
+              type = types.nullOr (types.strMatching "/[^:[:space:]]+");
+              default = null;
+              description = "Container path for managed /var/lib/<app> state, or null to leave state unmanaged.";
+            };
+            owner = mkOption {
+              type = types.str;
+              default = "root";
+              description = "Host user name or numeric UID for new state directories only.";
+            };
+            group = mkOption {
+              type = types.str;
+              default = "root";
+              description = "Host group name or numeric GID for new state directories only.";
+            };
+          };
+          proxy = {
+            name = mkOption {
+              type = types.nullOr (types.strMatching labelPattern);
+              default = null;
+              description = "DNS label override; does not change the app name or private network alias.";
+            };
+            port = mkOption {
+              type = types.nullOr types.port;
+              default = null;
+              description = "App HTTP port for Caddy, or null to disable its route. Host-networked apps must bind loopback themselves.";
+            };
+          };
+        };
+      });
+      description = "Apps with optional Caddy routes.";
+    };
+  };
+
+  config = mkIf cfg.enable {
+    assertions = [
+      { assertion = lib.all isLabel (lib.attrNames cfg.apps);
+        message = "Quadlet app names must be lowercase DNS labels."; }
+      { assertion = lib.all (name: isLabel name && !(lib.hasPrefix "private-" name)
+          && !(builtins.elem name [ "host" "none" ])) (lib.attrNames cfg.networks);
+        message = "Shared network names must be lowercase DNS labels, excluding host, none and private-* (reserved)."; }
+      { assertion = lib.length (lib.unique (map bridge (lib.attrNames bridges))) == lib.length (lib.attrNames bridges);
+        message = "Generated bridge interface names collide; rename one network or app."; }
+      { assertion = lib.length (lib.unique tcpPorts) == lib.length tcpPorts;
+        message = "Managed TCP ports collide (including Caddy, SSH and generated loopback ports); change a published port or app key."; }
+      { assertion = lib.length (lib.unique routeLabels) == lib.length routeLabels;
+        message = "Caddy app hostnames must be distinct."; }
+    ] ++ lib.concatLists (lib.mapAttrsToList (name: app:
+      let
+        nets = app.quadlet.containerConfig.networks or [ ];
+        special = builtins.elem nets [ [ "host" ] [ "none" ] ];
+      in [
+        { assertion = special || (lib.all (net: builtins.hasAttr net cfg.networks) nets && lib.unique nets == nets);
+          message = "App ${name}: use declared shared networks, [\"host\"], or [\"none\"] (not mixed)."; }
+        { assertion = lib.all validPublish (publications app) && (!special || publications app == [ ]);
+          message = "App ${name}: publishPorts requires bridge mode and explicit IPv4:hostPort:containerPort[/protocol] mappings."; }
+        { assertion = app.proxy.port != 0 && (app.proxy.port == null || nets != [ "none" ]);
+          message = "App ${name}: a Caddy route requires a nonzero port and a network other than none."; }
+        { assertion = (app.quadlet.rawConfig or null) == null;
+          message = "App ${name}: use structured Quadlet settings here; rawConfig bypasses managed networking and state."; }
+      ]) cfg.apps);
+
+    networking.nftables.enable = true;
+    networking.firewall = {
+      filterForward = true;
+      extraForwardRules = forwardRules;
+      # Aardvark listens on the shared bridge gateway, not on the LAN.
+      interfaces = lib.mapAttrs' (name: _: lib.nameValuePair (bridge name) {
+        allowedTCPPorts = [ 53 ];
+        allowedUDPPorts = [ 53 ];
+      }) cfg.networks;
+    };
+    virtualisation.podman = {
+      extraRuntimes = mkDefault [ ];
+      dns.openFirewall = mkDefault false;
+    };
+    virtualisation.containers.containersConf.settings.network.firewall_driver = "nftables";
+    systemd.sockets.podman.wantedBy = lib.mkForce [ ];
+    systemd.user.sockets.podman.wantedBy = lib.mkForce [ ];
+
+    virtualisation.quadlet = {
+      containers = lib.mapAttrs mkContainer cfg.apps;
+      networks = lib.mapAttrs (name: shared: {
+        autoStart = false;
+        networkConfig = {
+          driver = "bridge";
+          interfaceName = bridge name;
+          disableDns = !shared;
+          options.isolate = "strict";
+        };
+        serviceConfig.ExecStop = "";
+      }) bridges;
+    };
+
+    machineBase.ingress.routes = lib.mkMerge (lib.mapAttrsToList (name: app: {
+      ${routeLabel name app} = backendPort name app;
+    }) proxied);
+  };
+}

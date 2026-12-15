@@ -346,12 +346,29 @@
         "type": "github"
       }
     },
+    "quadlet-nix": {
+      "locked": {
+        "lastModified": 1796575557,
+        "narHash": "sha256-f/TfjgSAk5hwm/vLku7p2yYzXLBvrc8o3WuEcasPr60=",
+        "owner": "SEIAROTg",
+        "repo": "quadlet-nix",
+        "rev": "b1ab23cc9daa0e293318516fc7b85a226e2dc1e7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "SEIAROTg",
+        "repo": "quadlet-nix",
+        "rev": "b1ab23cc9daa0e293318516fc7b85a226e2dc1e7",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "deploy-rs": "deploy-rs",
         "home-manager": "home-manager",
         "my-home": "my-home",
         "nixpkgs": "nixpkgs_2",
+        "quadlet-nix": "quadlet-nix",
         "sops-nix": "sops-nix"
       }
     },

@@ -118,3 +118,36 @@ Create or edit your per-guest `secrets.yaml` with `sops edit secrets.yaml`. The 
    ```
 
    If it works, rerun the builder command with `switch` instead of the final `test`, or use deploy-rs as shown in step 3. If it fails, check from the existing key session or Proxmox node shell whether `/run/secrets-for-users/bali_password` exists and whether `sshd` allows password authentication. Do not print the hash. If a rebuilt CT generates a different host key, add its new recipient and run `sops updatekeys` before activating password auth again.
+
+## 6. Optional: Quadlet apps and LAN HTTPS
+
+Import `machine-base.nixosModules.containers` into the **deployable guest only** (not the bootstrap image), then enable `machineBase.containers`. The module uses rootful system Quadlets with nftables/Netavark and does not enable the Podman API socket. Individual apps keep their image’s user unless you specify `containerConfig.user`/`group`. Managed apps default to `noNewPrivileges = true`; set `quadlet.containerConfig.noNewPrivileges = false` for an app that needs to gain privileges at runtime.
+
+```nix
+machineBase.ingress.domain = "guest.example.com";
+machineBase.containers = {
+  enable = true;
+  networks.tools = { };
+  apps.dashboard = {
+    proxy = { name = "status"; port = 8080; };
+    state.mount = "/data";
+    quadlet.containerConfig = {
+      image = "ghcr.io/example/dashboard:1.2.3";
+      networks = [ "tools" ];
+      volumes = [ "/mnt/shared:/shared:ro" ];
+      environments.BACKEND_URL = "http://worker:9000";
+    };
+  };
+  apps.worker.quadlet.containerConfig = {
+    image = "ghcr.io/example/worker:2.0.0";
+    networks = [ "tools" ];
+  };
+};
+```
+
+- `quadlet` takes structured native quadlet-nix settings. `state.mount` creates and bind-mounts `/var/lib/<app>` before starting the unit. It defaults to root:root and `0700`; `state.owner` and `state.group` affect new directories only. Other bind sources are not auto-created; manage their ownership and mount dependencies separately. Use runtime files for secrets, not plaintext `environments` values.
+- By default each app gets a private bridge. Apps that join the same named bridge reach each other by **app name** and container port without publishing it. Shared bridges allow mutual traffic and outbound access; they are not per-port ACLs. `networks = [ "none" ];` disables container networking.
+- `proxy.port` adds an HTTPS route. `proxy.name` changes only the DNS label. A bridged backend gets a deterministic loopback port; collisions with managed TCP ports fail evaluation. With `networks = [ "host" ];`, the app must bind its HTTP server to `127.0.0.1` itself. Host mode cannot be combined with bridge membership or port publishing.
+- For a direct publication use native `publishPorts = [ "10.10.10.50:9443:8443/tcp" ];` (explicit IPv4 bind address). A LAN bind intentionally bypasses Caddy: Netavark DNAT traffic is allowed by the NixOS forward chain, so **do not rely on leaving the port out of `allowedTCPPorts` to block it**. Use `127.0.0.1` for guest-local access.
+- Point the app DNS names (or a wildcard DNS record) at the guest. NixOS requests an ACME DNS-01 certificate for the configured names, not a wildcard certificate. Put a zone-scoped `cloudflare_dns_token` in the guest’s encrypted `secrets.yaml` and set `sops.defaultSopsFile` to it (the template already does this). Ingress registers the secret and passes its runtime file to ACME; routes require the encrypted file. No public forwarding is needed. Caddy logs JSON requests without headers or query strings; paths remain visible. Override `services.caddy.virtualHosts."status.guest.example.com".logFormat` for apps with path credentials.
+- To proxy a native service without Podman, import `machine-base.nixosModules.ingress` and set `machineBase.ingress.routes.<label> = <port>;`. The service must listen on guest loopback. The containers module already imports ingress.

@@ -8,6 +8,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     my-home.url = "git+ssh://git@github.com/a-bali/nix-home.git";
+    quadlet-nix.url = "github:SEIAROTg/quadlet-nix/b1ab23cc9daa0e293318516fc7b85a226e2dc1e7";
     sops-nix = {
       url = "github:Mic92/sops-nix/d797e27c9d03344ffafabb8552549441517b04df";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -18,13 +19,24 @@
     };
   };
 
-  outputs = { nixpkgs, home-manager, my-home, sops-nix, deploy-rs, ... }: {
+  outputs = { nixpkgs, home-manager, my-home, quadlet-nix, sops-nix, deploy-rs, ... }: {
     nixosModules.proxmox-lxc = {
       imports = [
         ./modules/proxmox-lxc.nix
         sops-nix.nixosModules.sops
         home-manager.nixosModules.home-manager
         (import ./modules/home.nix { inherit (my-home) homeModules; })
+      ];
+    };
+    nixosModules.ingress = {
+      imports = [ sops-nix.nixosModules.sops ./modules/ingress.nix ];
+    };
+    nixosModules.containers = {
+      imports = [
+        quadlet-nix.nixosModules.quadlet
+        sops-nix.nixosModules.sops
+        ./modules/ingress.nix
+        ./modules/containers.nix
       ];
     };
     lib.mkDeployNode = import ./lib/deploy-node.nix { inherit deploy-rs; };
