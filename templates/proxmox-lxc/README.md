@@ -1,0 +1,120 @@
+# Proxmox LXC guest
+
+This checkout defines one NixOS guest. The bootstrap image starts with SSH public-key access for `bali`. After the CT is running, deploy new generations in place; you don’t need to rebuild or re-upload the image.
+
+> **Before building or encrypting secrets:** If you’re not the baseline maintainer, replace `keys/bali.pub` with your own SSH login public key and replace the age recovery recipient in `.sops.yaml` with your own. The bundled public keys belong to the maintainer. Guest evaluation requires access to the private `my-home` input or a compatible replacement.
+
+## 1. Build the bootstrap image
+
+From this checkout, review `name`, `system.stateVersion`, and the `machine-base` input in `flake.nix`. Confirm that `keys/bali.pub` matches the login key you intend to use. Leave `passwordAuth = false` for a new guest. If the checkout uses Git, add `flake.nix`, `keys/bali.pub`, and any other Nix source files to Git before building so Nix can see them.
+
+Run `nix flake lock` and keep `flake.lock` with this guest. On x86_64 Linux, build the image with:
+
+```sh
+nix build .#packages.x86_64-linux.image
+ls result/tarball/
+```
+
+From the Mac with the existing OrbStack builder, build remotely and copy the tarball back instead (Bash syntax):
+
+```sh
+builder='ssh-ng://nix-builder@orb?remote-program=sudo%20-n%20/nix/var/nix/profiles/default/bin/nix-daemon'
+image=$(nix build --eval-store auto --store "$builder" --no-link --print-out-paths \
+  .#packages.x86_64-linux.image) &&
+mkdir -p artifacts &&
+scp "nix-builder@orb:$image/tarball/nixos-*-x86_64-linux.tar.xz" artifacts/
+```
+
+The bootstrap image is for a **fresh CT**, not for restoring an enrolled guest. Its password option stays disabled even if the deployable configuration later enables it.
+
+## 2. Create and boot the CT on Proxmox
+
+Upload `nixos-<guest>-x86_64-linux.tar.xz` to the node’s **CT Templates** storage. From a Proxmox root shell, check the storage names (`pvesm status`) and adjust the example for your guest and network. This uses a privileged CT, the existing `vmbr0` bridge on VLAN 10, and `local-lvm` for the root disk. The DHCP example assumes a DHCP server already serves that VLAN; it does not create a bridge or a DHCP server.
+
+```sh
+GUEST=my-guest  # Match name in flake.nix and the uploaded filename.
+CT=$(pvesh get /cluster/nextid)
+printf 'Creating CT %s (%s)\n' "$CT" "$GUEST"
+pct create "$CT" "local:vztmpl/nixos-$GUEST-x86_64-linux.tar.xz" \
+  --ostype nixos --arch amd64 --hostname "$GUEST" \
+  --unprivileged 0 --features nesting=1 \
+  --net0 name=eth0,bridge=vmbr0,tag=10,ip=dhcp \
+  --nameserver 10.10.10.1 --searchdomain lan \
+  --rootfs local-lvm:4 --cores 2 --memory 1024 &&
+printf '%s\n' 'lxc.mount.entry: tmpfs run tmpfs rw,nosuid,nodev,mode=0755,create=dir 0 0' \
+  >> "/etc/pve/lxc/$CT.conf" && pct start "$CT"
+```
+
+### Use a fixed IPv4 address instead
+
+Allocate an unused address outside the DHCP server’s dynamic pool, or have the network administrator reserve it so it cannot be leased to another device. Replace the `--net0` line in `pct create` with this line, substituting your allocated address, prefix length, and gateway:
+
+```sh
+--net0 name=eth0,bridge=vmbr0,tag=10,ip=10.10.10.200/24,gw=10.10.10.1
+```
+
+`10.10.10.200` is an example, not a confirmed free address. Keep `--nameserver` and `--searchdomain` set to the DNS settings for your network. Proxmox writes the static configuration for `systemd-networkd`; do not also set the address in `flake.nix`.
+
+For an **existing CT**, use **CT → Network → eth0 → Edit** in Proxmox to set **IPv4/CIDR** and **Gateway (IPv4)**. Keep the existing bridge, VLAN, and MAC address. Make the change from the Proxmox UI or node shell, not over guest SSH, then shut down and start the CT so Proxmox regenerates the guest configuration. Update `deployHost` to the new address once verified. If you prefer a fixed address assigned by DHCP instead, keep `ip=dhcp` and bind the CT’s MAC address to a reserved lease on your DHCP server.
+
+### Verify networking and SSH
+
+Use `ostype=nixos`, not `unmanaged`: the baseline expects Proxmox to populate hostname and network configuration. After boot, check the guest address and default route, and get the public host key from the trusted node shell:
+
+```sh
+pct exec "$CT" -- /run/current-system/sw/bin/ip -brief address
+pct exec "$CT" -- /run/current-system/sw/bin/ip -4 route show default
+pct exec "$CT" -- /run/current-system/sw/bin/cat /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Verify the guest’s SSH host key against that public key before accepting it. Log in as `bali` with your login key and check `hostname`, `networkctl status eth0`, `systemctl --failed`, and `systemctl list-timers nix-gc.timer`. Reboot and repeat the checks. If SSH or networking fails, `pct enter "$CT"` from the Proxmox root shell gives you a recovery shell on the running CT without guest credentials.
+
+## 3. Deploy new generations
+
+Run these commands from the guest checkout. Replace `test` with `name` from `flake.nix` and `GUEST` with the CT’s IP or SSH hostname. For deploy-rs, set `deployHost` in `flake.nix` to that address. The CT’s name does not create a DNS record.
+
+| Command | What it does |
+| --- | --- |
+| `nix run .#deploy-rs -- .#test` | Builds on the CT and activates a persistent generation, with deploy-rs activation confirmation and rollback. |
+| `nix run .#deploy-builder -- test bali@GUEST test` | Builds on OrbStack, copies the closure to the CT, and activates temporarily without changing the boot default. |
+| `nix run .#deploy-builder -- test bali@GUEST switch` | Builds on OrbStack and makes the new generation the boot default. This path does not provide deploy-rs’s automatic rollback. |
+
+The builder takes its SSH destination from the command line, not `deployHost`. It uses your installed Bash, Nix, and SSH, and expects trusted host keys and noninteractive sudo on both endpoints. Override `BUILDER_STORE` if your builder differs. Neither deployment needs a sibling checkout for its scripts when using a published baseline input.
+
+Edit the guest configuration and rerun your chosen target for later generations. Run `nix flake update machine-base` to pick up a newer shared baseline, review the lockfile diff, then deploy. You don’t need to repeat enrollment unless the guest’s SOPS identity changes.
+
+## 4. Optional: enroll the guest for secrets
+
+The template includes `.sops.yaml` with the operator’s public recovery recipient, not a pre-populated `secrets.yaml`. After the first key-only boot, verify and accept the CT’s Ed25519 host key as described above, then run `nix run .#enroll-secrets -- bali@GUEST` from the guest checkout, replacing `GUEST` with the CT’s IP or SSH hostname. The app comes from the pinned baseline and requires `sops`, Mike Farah `yq` v4, and either `ssh-to-age` on your PATH or Nix to run it. It connects to the address you pass with strict SSH host-key checking. It adds the guest recipient, retains existing recipients, and updates the recipient list of `secrets.yaml` if that file already exists. It does not create secrets, enable password SSH, or deploy. For an existing file, the operator needs a SOPS identity that can already decrypt it.
+
+Create or edit your per-guest `secrets.yaml` with `sops edit secrets.yaml`. The deployable configuration uses it as `sops.defaultSopsFile` when present. Declare each app secret explicitly in the guest-only module in `flake.nix` or a module it imports (for example, `sops.secrets.my_app_token = { owner = "my-app"; mode = "0400"; };`). Pass `config.sops.secrets.my_app_token.path` to the app rather than reading or interpolating the secret at evaluation time. The bootstrap image omits these guest-only modules. If a rebuilt CT has a new host key, verify it, rerun enrollment, and remove any retired recipient from `.sops.yaml` and the ciphertext with `sops updatekeys secrets.yaml`. When revoking a recipient that previously had access, also consider rotating the SOPS data key and the credentials themselves; old ciphertext may still exist in history or backups.
+
+## 5. Optional: enable password SSH
+
+1. After enrollment, add a top-level `bali_password` containing a **password hash**, not the password. For a new `secrets.yaml`, use Bash to prompt for a new password and stream its hash directly into SOPS. This example uses Nix, `jq`, and `sops` and works without `mkpasswd` on the Mac. Don’t use shell tracing:
+
+   ```bash
+   (
+     set -euo pipefail
+     test ! -e secrets.yaml
+     tmp=$(mktemp .secrets.XXXXXXXX)
+     trap 'rm -f "$tmp"' EXIT
+     nix shell nixpkgs#openssl -c openssl passwd -6 \
+       | jq -Rs '{bali_password: sub("\n$"; "") | select(startswith("$6$"))}' \
+       | sops encrypt --input-type json --output-type yaml \
+           --filename-override secrets.yaml /dev/stdin > "$tmp"
+     grep -q '^bali_password: ENC\[' "$tmp"
+     mv "$tmp" secrets.yaml
+   )
+   ```
+
+   If `secrets.yaml` already exists, use `sops edit secrets.yaml` rather than overwriting it. Only commit ciphertext and public recipients, never a plaintext password, unencrypted hash, or private key.
+2. Set `passwordAuth = true` in `flake.nix`. Merely including `bali_password` does not enable SSH passwords. If using Git, add the encrypted YAML and `.sops.yaml`. Run `nix run .#deploy-builder -- test bali@GUEST test`, substituting your guest name for the first `test` if needed. During activation, sops-nix uses the guest’s private host key to decrypt the hash before NixOS configures `bali`.
+3. Keep a working key-based session open. From a fresh terminal, verify password SSH without public-key fallback (replace `GUEST` with the actual address):
+
+   ```sh
+   ssh -o ControlPath=none -o PubkeyAuthentication=no \
+     -o PreferredAuthentications=password bali@GUEST
+   ```
+
+   If it works, rerun the builder command with `switch` instead of the final `test`, or use deploy-rs as shown in step 3. If it fails, check from the existing key session or Proxmox node shell whether `/run/secrets-for-users/bali_password` exists and whether `sshd` allows password authentication. Do not print the hash. If a rebuilt CT generates a different host key, add its new recipient and run `sops updatekeys` before activating password auth again.
