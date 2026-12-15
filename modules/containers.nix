@@ -29,10 +29,11 @@ let
     && lib.toInt (builtins.elemAt m 2) <= 65535
     && lib.toInt (builtins.elemAt m 3) <= 65535;
   # Conservative: reserve TCP numbers regardless of bind address.
-  tcpPorts = lib.mapAttrsToList backendPort proxied ++ lib.concatMap
+  appTcpPorts = lib.mapAttrsToList backendPort proxied ++ lib.concatMap
     (app: map (m: lib.toInt (builtins.elemAt m 2))
       (builtins.filter (m: validPublish m && builtins.elem (builtins.elemAt m 5) [ null "tcp" ]) (publications app)))
-    (lib.attrValues cfg.apps) ++ [ 80 443 ] ++ config.services.openssh.ports;
+    (lib.attrValues cfg.apps);
+  reservedTcpPorts = lib.unique ([ 80 443 ] ++ config.services.openssh.ports ++ cfg.reservedTCPPorts);
   forwardRules = lib.concatStrings (lib.mapAttrsToList (name: shared: ''
     iifname "${bridge name}" oifname "${cfg.uplink}" accept
     ${lib.optionalString shared ''iifname "${bridge name}" oifname "${bridge name}" accept''}
@@ -92,6 +93,11 @@ in
       default = "eth0";
       description = "Guest interface through which container bridges may initiate forwarded connections.";
     };
+    reservedTCPPorts = mkOption {
+      type = types.listOf (types.ints.between 1 65535);
+      default = [ ];
+      description = "Additional TCP listener ports reserved by guest services. Managed app backends and publications may not use them.";
+    };
     networks = mkOption {
       type = types.attrsOf (types.submodule { });
       default = { };
@@ -149,8 +155,10 @@ in
         message = "Shared network names must be lowercase DNS labels, excluding host, none and private-* (reserved)."; }
       { assertion = lib.length (lib.unique (map bridge (lib.attrNames bridges))) == lib.length (lib.attrNames bridges);
         message = "Generated bridge interface names collide; rename one network or app."; }
-      { assertion = lib.length (lib.unique tcpPorts) == lib.length tcpPorts;
-        message = "Managed TCP ports collide (including Caddy, SSH and generated loopback ports); change a published port or app key."; }
+      { assertion = lib.length (lib.unique appTcpPorts) == lib.length appTcpPorts;
+        message = "Managed app TCP ports collide; change a published port, host-mode port or app key."; }
+      { assertion = lib.intersectLists reservedTcpPorts appTcpPorts == [ ];
+        message = "Managed app TCP ports collide with reserved listener ports (Caddy, SSH or reservedTCPPorts)."; }
       { assertion = lib.length (lib.unique routeLabels) == lib.length routeLabels;
         message = "Caddy app hostnames must be distinct."; }
     ] ++ lib.concatLists (lib.mapAttrsToList (name: app:
