@@ -151,3 +151,127 @@ machineBase.containers = {
 - For a direct publication use native `publishPorts = [ "10.10.10.50:9443:8443/tcp" ];` (explicit IPv4 bind address). A LAN bind intentionally bypasses Caddy: Netavark DNAT traffic is allowed by the NixOS forward chain, so **do not rely on leaving the port out of `allowedTCPPorts` to block it**. Use `127.0.0.1` for guest-local access.
 - Point the app DNS names (or a wildcard DNS record) at the guest. NixOS requests an ACME DNS-01 certificate for the configured names, not a wildcard certificate. Put a zone-scoped `cloudflare_dns_token` in the guest’s encrypted `secrets.yaml` and set `sops.defaultSopsFile` to it (the template already does this). Ingress registers the secret and passes its runtime file to ACME; routes require the encrypted file. No public forwarding is needed. Caddy logs JSON requests without headers or query strings; paths remain visible. Override `services.caddy.virtualHosts."status.guest.example.com".logFormat` for apps with path credentials.
 - To proxy a native service without Podman, import `machine-base.nixosModules.ingress` and set `machineBase.ingress.routes.<label> = <port>;`. The service must listen on guest loopback. The containers module already imports ingress.
+
+## 7. Optional: per-app Restic backups
+
+With `machine-base.nixosModules.containers` imported and `machineBase.containers.enable = true`, opt each managed app in separately. The module creates a native `services.restic.backups.app-<app>` job. It uses `/var/lib/<app>` as the default source when the app has a managed `state.mount`; that is the **host** directory, not the container mount path. The destination defaults to the machine's `repositoryBase` with `/<app>` appended (a trailing slash on the base is removed). App names therefore determine both the job name and repository location.
+
+First create the encrypted secrets with `sops edit secrets.yaml`. Declare at least a `restic_password` secret; keep a recovery copy of the password somewhere independent of the backup and guest. SOPS paths below refer to runtime files, not secret values in Nix. The password file and any private credentials must be readable by the backup job user (root by default) and protected from other users. Do not put credentials in Nix strings or the Nix store.
+
+### Machine defaults and SFTP
+
+For example, in the deployable guest's module:
+
+```nix
+{ config, lib, ... }: {
+  sops.secrets.restic_password = { mode = "0400"; };
+
+  machineBase.containers.backup = {
+    repositoryBase = "sftp:backup@backup-host:/backups/my-guest";
+    # These are native services.restic.backups options. Use mkDefault on
+    # each machine-wide definition so an app can override it normally.
+    defaults = {
+      passwordFile = lib.mkDefault config.sops.secrets.restic_password.path;
+      timerConfig.OnCalendar = lib.mkDefault "daily";
+      timerConfig.Persistent = lib.mkDefault true;
+      timerConfig.RandomizedDelaySec = lib.mkDefault "30min";
+      # Explicitly opt in only after preparing the repository location:
+      # initialize = lib.mkDefault true;
+      # Optional retention, off by default:
+      # pruneOpts = lib.mkDefault [ "--keep-daily 7" "--keep-weekly 4" ];
+    };
+  };
+}
+```
+
+This produces, for example, `sftp:backup@backup-host:/backups/my-guest/dashboard`. Prepare the server-side parent directory and permissions. The job runs as root by default: SSH uses **root's on-guest** configuration and normal identity selection, not the operator's Mac key. Provision and verify the server's host key in root's known-hosts file before running a backup. Do not disable SSH host-key checking.
+
+To use a particular SOPS-managed private key instead, declare `sops.secrets.backup_ssh_key = { mode = "0400"; };` and add this native option to `defaults` (or to an individual app's `backup.settings`):
+
+```nix
+extraOptions = lib.mkDefault [
+  "sftp.command='ssh -i ${config.sops.secrets.backup_ssh_key.path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes backup@backup-host -s sftp'"
+];
+```
+
+The SSH destination in `sftp.command` must match the repository server. Avoid spaces and shell metacharacters in these values. If an app overrides the repository to another backend or host, also replace or clear the inherited `extraOptions` as needed.
+
+### S3-compatible storage
+
+Use a base such as `s3:https://s3.example.com/my-bucket/my-guest`, a Restic password, and an environment file for backend credentials. Set `repositoryBase` and use native `environmentFile` in `defaults`. For example, with SOPS secrets `s3_access_key` and `s3_secret_key`:
+
+```nix
+{ config, lib, ... }: {
+  sops.secrets = {
+    restic_password = { mode = "0400"; };
+    s3_access_key = { };
+    s3_secret_key = { };
+  };
+  sops.templates.restic-s3 = {
+    mode = "0400";
+    content = ''
+      AWS_ACCESS_KEY_ID=${config.sops.placeholder.s3_access_key}
+      AWS_SECRET_ACCESS_KEY=${config.sops.placeholder.s3_secret_key}
+    '';
+  };
+  machineBase.containers.backup = {
+    repositoryBase = "s3:https://s3.example.com/my-bucket/my-guest";
+    defaults = {
+      passwordFile = lib.mkDefault config.sops.secrets.restic_password.path;
+      environmentFile = lib.mkDefault config.sops.templates.restic-s3.path;
+    };
+  };
+}
+```
+
+The template must be a valid systemd `EnvironmentFile`; quote or escape values as required by its syntax. Grant only the bucket permissions required for backup and restoration. Refer to Restic's S3 backend documentation for provider-specific options. If overriding an S3 app to use SFTP, set `environmentFile = null;` if it should not inherit the S3 credentials.
+
+### Configure an app
+
+Define the opt-in and its native Restic options alongside the app, for example in `apps/dashboard.nix`:
+
+```nix
+{ pkgs, ... }: {
+  machineBase.containers.apps.dashboard = {
+    state.mount = "/data";
+    # Existing quadlet.containerConfig settings go here.
+    backup = {
+      enable = true;
+      settings = {
+        # Optional: a complete repository, replacing the derived one.
+        # repository = "sftp:backup@other-host:/backups/dashboard";
+        timerConfig.OnCalendar = "hourly";
+        exclude = [ "cache" "*.tmp" ];
+        # Replace machine retention, or use [] to disable it for this app.
+        # pruneOpts = [ ];
+        backupPrepareCommand = ''
+          #!${pkgs.runtimeShell}
+          set -eu
+          # Create any consistent database dump in an included path here.
+        '';
+        backupCleanupCommand = ''
+          #!${pkgs.runtimeShell}
+          set -eu
+          # Remove staging files; tolerate failed or partial preparation.
+        '';
+      };
+    };
+  };
+}
+```
+
+`settings` is a Nix module for the native Restic job: use its `paths`, `exclude`, `dynamicFilesFrom`, `extraBackupArgs`, `backupPrepareCommand`, `backupCleanupCommand`, `timerConfig`, `pruneOpts`, `initialize`, and other NixOS Restic options directly. Hooks are executable scripts and need a shebang. The cleanup hook runs as a systemd post-stop action, including after relevant failures; it is not a success notification and must tolerate incomplete preparation. Interruptions can leave plaintext staging files: protect and monitor them.
+
+To replace the managed-state default or include additional roots, set `settings.paths` to the **complete** list, for example `[ "/var/lib/dashboard" "/srv/dashboard-attachments" ]`. If there is no managed state, set `paths`, `dynamicFilesFrom`, or `command` explicitly. For a `command` backup on an app with managed state, set `paths = [ ];` because native Restic jobs cannot combine file and command backups. If using `repositoryFile` instead of a derived repository, also set `repository = null;`. `exclude` uses Restic exclusion patterns; `dynamicFilesFrom` and `extraBackupArgs` provide more advanced selection. See the NixOS Restic options and Restic documentation for their exact semantics.
+
+Machine settings marked `mkDefault` are overridden by ordinary app definitions, including `pruneOpts = [ ];` or `environmentFile = null;`. Individual nested timer attributes merge, so override each inherited attribute you want to change. Native Nix module priorities and list merging apply. The effective jobs can also be inspected or configured through `services.restic.backups.app-dashboard`; conflicting normal-priority definitions need normal Nix module conflict resolution.
+
+A live database is not necessarily consistent when copied. Use an application-supported snapshot, SQLite-consistent backup, or database dump in a root-only staging directory included in `paths`. Ensure preparation failures stop the backup, and test cleanup and restoration. For local or externally mounted sources, arrange and verify mount dependencies so a missing mount is not mistaken for valid data.
+
+### Run and restore
+
+Initialize each repository deliberately (`initialize = true` on the job, or initialize it manually with the job's wrapper and credentials). Automatic pruning is **off** unless `pruneOpts` is configured. Each app should have its own repository; do not point multiple apps at the same one without understanding Restic's retention and locking behavior. Restic encryption does not replace destination access controls or off-site redundancy.
+
+After deploying, check `systemctl status restic-backups-app-dashboard.timer` and `systemctl list-timers 'restic-backups-*'`. Run a backup with `sudo systemctl start restic-backups-app-dashboard.service`, then inspect its result with `systemctl status` and `journalctl -u restic-backups-app-dashboard.service`. Monitor failures and backup age; an active timer alone does not mean backups succeed.
+
+List snapshots with `sudo restic-app-dashboard snapshots`. Test recovery to a separate directory, for example `sudo restic-app-dashboard restore latest --target /tmp/dashboard-restore`, and inspect the restored tree before relying on it. The generated wrapper reads the same runtime credentials as the job; never restore over live application data without an app-specific recovery procedure. Renaming an app changes its derived repository; removing an app removes its timer, not its stored backups. Keep the old repository location and credentials for recovery.

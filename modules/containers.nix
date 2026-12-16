@@ -15,6 +15,14 @@ let
   bridges = lib.mapAttrs' (name: _: lib.nameValuePair (privateNet name) false) private
     // lib.mapAttrs (_: _: true) cfg.networks;
   proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
+  backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
+  backupName = name: "app-${name}";
+  backupJob = name: app: { ... }: {
+    imports = [ cfg.backup.defaults app.backup.settings ];
+    repository = mkIf (cfg.backup.repositoryBase != null)
+      (mkDefault "${lib.removeSuffix "/" cfg.backup.repositoryBase}/${name}");
+    paths = mkIf (app.state.mount != null) (mkDefault [ "/var/lib/${name}" ]);
+  };
   backendPort = name: app: if isHost app then app.proxy.port else
     20000 + lib.mod (lib.fromHexString (shortHash name)) 20000;
   routeLabel = name: app: if app.proxy.name == null then name else app.proxy.name;
@@ -98,6 +106,18 @@ in
       default = [ ];
       description = "Additional TCP listener ports reserved by guest services. Managed app backends and publications may not use them.";
     };
+    backup = {
+      repositoryBase = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Base Restic repository location; the app name is appended. Override repository in app backup settings if needed.";
+      };
+      defaults = mkOption {
+        type = types.deferredModule;
+        default = { };
+        description = "Restic job module imported for every app; use mkDefault for overridable settings.";
+      };
+    };
     networks = mkOption {
       type = types.attrsOf (types.submodule { });
       default = { };
@@ -110,6 +130,14 @@ in
           quadlet = mkOption {
             type = types.attrsOf types.anything;
             description = "Native quadlet-nix container object. Network names may reference declared shared bridges, or be host or none.";
+          };
+          backup = {
+            enable = lib.mkEnableOption "a Restic backup for this app";
+            settings = mkOption {
+              type = types.deferredModule;
+              default = { };
+              description = "Native services.restic.backups job settings for this app.";
+            };
           };
           state = {
             mount = mkOption {
@@ -148,6 +176,8 @@ in
 
   config = mkIf cfg.enable {
     assertions = [
+      { assertion = cfg.backup.repositoryBase == null || (cfg.backup.repositoryBase != "" && cfg.backup.repositoryBase != "/");
+        message = "machineBase.containers.backup.repositoryBase must be a nonempty repository prefix, not /; use app backup settings for a complete repository."; }
       { assertion = lib.all isLabel (lib.attrNames cfg.apps);
         message = "Quadlet app names must be lowercase DNS labels."; }
       { assertion = lib.all (name: isLabel name && !(lib.hasPrefix "private-" name)
@@ -161,7 +191,10 @@ in
         message = "Managed app TCP ports collide with reserved listener ports (Caddy, SSH or reservedTCPPorts)."; }
       { assertion = lib.length (lib.unique routeLabels) == lib.length routeLabels;
         message = "Caddy app hostnames must be distinct."; }
-    ] ++ lib.concatLists (lib.mapAttrsToList (name: app:
+    ] ++ lib.mapAttrsToList (name: _: let job = config.services.restic.backups.${backupName name}; in {
+      assertion = (job.paths != null && job.paths != [ ]) || job.dynamicFilesFrom != null || job.command != [ ];
+      message = "App ${name}: backup requires paths, dynamicFilesFrom, or command; configure backup.settings if there is no managed state.";
+    }) backedUp ++ lib.concatLists (lib.mapAttrsToList (name: app:
       let
         nets = app.quadlet.containerConfig.networks or [ ];
         special = builtins.elem nets [ [ "host" ] [ "none" ] ];
@@ -175,6 +208,9 @@ in
         { assertion = (app.quadlet.rawConfig or null) == null;
           message = "App ${name}: use structured Quadlet settings here; rawConfig bypasses managed networking and state."; }
       ]) cfg.apps);
+
+    services.restic.backups = lib.mapAttrs' (name: app:
+      lib.nameValuePair (backupName name) (backupJob name app)) backedUp;
 
     networking.nftables.enable = true;
     networking.firewall = {
