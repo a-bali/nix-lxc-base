@@ -4,6 +4,7 @@ let
   cfg = config.machineBase.containers;
   labelPattern = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
   isLabel = name: builtins.match labelPattern name != null;
+  aliasType = (import ../lib/ingress-alias.nix { inherit lib; }).type;
   shortHash = name: builtins.substring 0 10 (builtins.hashString "sha256" name);
   bridge = name: "lc${shortHash name}";
   privateNet = name: "private-${name}";
@@ -25,6 +26,8 @@ let
     repository = mkIf (cfg.backup.repositoryBase != null)
       (mkDefault "${lib.removeSuffix "/" cfg.backup.repositoryBase}/${name}");
     paths = mkIf (app.state.mount != null) (mkDefault [ (statePath name) ]);
+    # Added at normal priority (not mkDefault) so app additions are appended
+    # alongside the generated exclusion instead of replacing it.
     extraBackupArgs = lib.optionals app.backup.enableSqlite [
       "--exclude-file=${backupRuntime name}/sqlite/excludes"
     ];
@@ -33,6 +36,9 @@ let
     20000 + lib.mod (lib.fromHexString (shortHash name)) 20000;
   routeLabel = name: app: if app.proxy.name == null then name else app.proxy.name;
   routeLabels = lib.mapAttrsToList routeLabel proxied;
+  secretVolumes = app:
+    lib.mapAttrsToList (secret: spec:
+      "${config.sops.secrets.${secret}.path}:${spec.path}:ro") app.secretFiles;
   # A single explicit IPv4 mapping per entry; advanced Podman syntax can use raw Quadlets.
   parsePublish = value: builtins.match
     "([0-9]{1,3}(\\.[0-9]{1,3}){3}):([1-9][0-9]{0,4}):([1-9][0-9]{0,4})(/(tcp|udp|sctp))?" value;
@@ -61,6 +67,7 @@ let
       onBridge = !(builtins.elem nets [ [ "host" ] [ "none" ] ]);
       managed = app.state.mount != null;
       stateDir = statePath name;
+      mounts = secretVolumes app;
       unit = raw.unitConfig or { };
       service = raw.serviceConfig or { };
       prepareState = pkgs.writeShellScript "${name}-prepare-state" ''
@@ -81,11 +88,17 @@ let
       containerConfig = cc // {
         pull = cc.pull or (mkDefault "missing");
         noNewPrivileges = cc.noNewPrivileges or (mkDefault true);
+        readOnly = cc.readOnly or (mkDefault true);
+        dropCapabilities = cc.dropCapabilities or (mkDefault [ "ALL" ]);
         networks = map (net: if builtins.hasAttr net bridges then
           config.virtualisation.quadlet.networks.${net}.ref else net) nets;
         networkAliases = lib.unique ((cc.networkAliases or [ ]) ++ lib.optional onBridge name);
-      } // lib.optionalAttrs managed {
-        volumes = (cc.volumes or [ ]) ++ [ "${stateDir}:${app.state.mount}:rw,nocopy" ];
+      } // lib.optionalAttrs (managed || mounts != [ ]) {
+        volumes = (cc.volumes or [ ]) ++ mounts
+          ++ lib.optional managed "${stateDir}:${app.state.mount}:rw,nocopy";
+      } // lib.optionalAttrs (app.environmentSecrets != { }) {
+        environmentFiles = (cc.environmentFiles or [ ])
+          ++ [ config.sops.templates."${name}-env".path ];
       } // {
         publishPorts = (cc.publishPorts or [ ]) ++ lib.optional (app.proxy.port != null && onBridge)
           "127.0.0.1:${toString (backendPort name app)}:${toString app.proxy.port}/tcp";
@@ -135,7 +148,15 @@ in
         options = {
           quadlet = mkOption {
             type = types.attrsOf types.anything;
-            description = "Native quadlet-nix container object. Network names may reference declared shared bridges, or be host or none.";
+            default = { };
+            description = ''
+              Native quadlet-nix container object. Supported top-level keys are
+              autoStart, containerConfig, quadletConfig, serviceConfig, and
+              unitConfig; nested settings follow quadlet-nix's container schema.
+              Assign the object as a whole. Network names may reference declared
+              shared bridges, or be host or none. rawConfig is rejected because
+              it bypasses managed networking and state.
+            '';
           };
           backup = {
             enable = lib.mkEnableOption "a Restic backup for this app";
@@ -155,7 +176,14 @@ in
             settings = mkOption {
               type = types.deferredModule;
               default = { };
-              description = "Native services.restic.backups job settings for this app.";
+              description = ''
+                Native services.restic.backups job settings for this app.
+                Machine defaults, generated repository, and managed paths use
+                mkDefault so app settings may replace them. The generated SQLite
+                exclude argument is added at normal priority, so additions to
+                extraBackupArgs are appended alongside it; avoid mkForce on
+                extraBackupArgs unless intentionally replacing it.
+              '';
             };
           };
           state = {
@@ -175,6 +203,62 @@ in
               description = "Host group name or numeric GID for new state directories only.";
             };
           };
+          environmentSecrets = mkOption {
+            type = types.attrsOf types.str;
+            default = { };
+            description = ''
+              Map of container environment variable names to top-level SOPS keys.
+              The module declares each secret, renders the <app>-env template with
+              mode 0400, appends it to containerConfig.environmentFiles, and adds
+              the app service to the secret and template restartUnits. Secret
+              permissions may still be set directly under sops.secrets.<key>.
+            '';
+          };
+          secretFiles = mkOption {
+            type = types.attrsOf (types.submodule ({ config, ... }: {
+              options = {
+                path = mkOption {
+                  type = types.strMatching "/[^:[:space:]]+";
+                  default = "/run/${config._module.args.name}";
+                  description = "Container path for the read-only mounted secret file.";
+                };
+                owner = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "SOPS file owner; passed to sops.secrets.<name>.owner when set.";
+                };
+                group = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "SOPS file group; passed to sops.secrets.<name>.group when set.";
+                };
+                uid = mkOption {
+                  type = types.nullOr types.int;
+                  default = null;
+                  description = "SOPS file numeric UID; passed to sops.secrets.<name>.uid when set.";
+                };
+                gid = mkOption {
+                  type = types.nullOr types.int;
+                  default = null;
+                  description = "SOPS file numeric GID; passed to sops.secrets.<name>.gid when set.";
+                };
+                mode = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "SOPS file mode; passed to sops.secrets.<name>.mode when set.";
+                };
+              };
+            }));
+            default = { };
+            description = ''
+              SOPS secrets mounted read-only into the container, keyed by top-level
+              SOPS key. Each entry's path defaults to /run/<secret>. The module
+              declares sops.secrets.<secret>, mounts its runtime file at path:ro,
+              and adds the app service to its restartUnits. Optional permission
+              fields are passed to sops.secrets when set. Reference the mounted
+              file path through containerConfig.environments where needed.
+            '';
+          };
           proxy = {
             name = mkOption {
               type = types.nullOr (types.strMatching labelPattern);
@@ -185,6 +269,15 @@ in
               type = types.nullOr types.port;
               default = null;
               description = "App HTTP port for Caddy, or null to disable its route. Host-networked apps must bind loopback themselves.";
+            };
+            aliases = mkOption {
+              type = types.listOf aliasType;
+              default = [ ];
+              description = ''
+                Additional Caddy hostnames for this app's proxy route. Each entry
+                is a hostname string or an attrset with host, mode (copy, proxy,
+                or redirect), and extraConfig. Requires proxy.port.
+              '';
             };
           };
         };
@@ -232,6 +325,20 @@ in
           message = "App ${name}: a Caddy route requires a nonzero port and a network other than none."; }
         { assertion = (app.quadlet.rawConfig or null) == null;
           message = "App ${name}: use structured Quadlet settings here; rawConfig bypasses managed networking and state."; }
+        { assertion = app.proxy.aliases == [ ] || app.proxy.port != null;
+          message = "App ${name}: proxy.aliases requires proxy.port."; }
+        { assertion = lib.all (env: builtins.match "[A-Za-z_][A-Za-z0-9_]*" env != null)
+            (lib.attrNames app.environmentSecrets);
+          message = "App ${name}: environmentSecrets keys must be valid environment variable names."; }
+        { assertion =
+            let
+              q = app.quadlet;
+              autoStart = q.autoStart or true;
+            in
+            lib.all (key: builtins.isAttrs (q.${key} or { }))
+              [ "containerConfig" "unitConfig" "serviceConfig" "quadletConfig" ]
+            && (builtins.isBool autoStart || builtins.isString autoStart);
+          message = "App ${name}: quadlet must use attrset containerConfig/unitConfig/serviceConfig/quadletConfig and bool or string autoStart."; }
       ]) cfg.apps);
 
     services.restic.backups = lib.mapAttrs' (name: app:
@@ -289,5 +396,37 @@ in
     machineBase.ingress.routes = lib.mkMerge (lib.mapAttrsToList (name: app: {
       ${routeLabel name app} = backendPort name app;
     }) proxied);
+
+    machineBase.ingress.aliases = lib.concatLists (lib.mapAttrsToList (name: app:
+      map (alias: alias // { route = routeLabel name app; }) app.proxy.aliases) proxied);
+
+    sops.secrets = lib.mkMerge (lib.concatLists (lib.mapAttrsToList (name: app:
+      let
+        service = [ "${name}.service" ];
+        envSecrets = lib.unique (lib.attrValues app.environmentSecrets);
+        envDefs = map (secret: {
+          ${secret}.restartUnits = service;
+        }) envSecrets;
+        fileDefs = lib.mapAttrsToList (secret: spec: {
+          ${secret} = {
+            restartUnits = service;
+          } // lib.optionalAttrs (spec.owner != null) { inherit (spec) owner; }
+            // lib.optionalAttrs (spec.group != null) { inherit (spec) group; }
+            // lib.optionalAttrs (spec.uid != null) { inherit (spec) uid; }
+            // lib.optionalAttrs (spec.gid != null) { inherit (spec) gid; }
+            // lib.optionalAttrs (spec.mode != null) { inherit (spec) mode; };
+        }) app.secretFiles;
+      in envDefs ++ fileDefs) cfg.apps));
+
+    sops.templates = lib.mkMerge (lib.mapAttrsToList (name: app:
+      lib.optionalAttrs (app.environmentSecrets != { }) {
+        "${name}-env" = {
+          mode = "0400";
+          content = lib.concatStrings (lib.mapAttrsToList
+            (env: secret: "${env}=${config.sops.placeholder.${secret}}\n")
+            app.environmentSecrets);
+          restartUnits = [ "${name}.service" ];
+        };
+      }) cfg.apps);
   };
 }

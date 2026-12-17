@@ -6,14 +6,14 @@ A shared NixOS baseline and flake template for headless x86_64 Proxmox LXC guest
 
 - Proxmox-managed hostname and networking, with defaults for a privileged CT.
 - The `bali` admin account with Fish, passwordless sudo, and SSH public-key access. Root SSH is disabled; password SSH is an optional per-guest SOPS setting.
-- UTC system time and Budapest time in `bali`’s Fish sessions, plus shared Home Manager shell, tmux, and Linux settings.
+- UTC system time and Budapest time in `bali`’s Fish sessions, plus optional shared Home Manager shell, tmux, and Linux settings.
 - Nix store optimisation and weekly garbage collection, ordinary NixOS help and tools, and deployment via deploy-rs or an OrbStack builder.
 
-Guests own their state version, credentials, firewall policy, mounts, and services. The baseline enables Nix sandbox fallback for LXC compatibility; set `machineBase.proxmoxLxc.sandboxFallback = false;` in a guest to fail a sandboxed build rather than retry it unsandboxed if sandbox setup fails. The shared Home Manager configuration comes from the private `my-home` input, so the operator needs access to it when evaluating the guest flake.
+Guests own their state version, credentials, firewall policy, mounts, and services. The baseline enables Nix sandbox fallback for LXC compatibility; set `machineBase.proxmoxLxc.sandboxFallback = false;` in a guest to fail a sandboxed build rather than retry it unsandboxed if sandbox setup fails. The guest helper (`machine-base.lib.mkProxmoxLxcGuest`) keeps Home Manager opt-in via `home = true`; the template defaults to `home = false` and therefore does not evaluate the shared Home Manager modules. The baseline flake still pins the private `my-home` input, so guest evaluation still needs access to that repository unless you use a compatible fork.
 
 ## Create a guest checkout
 
-> **For other operators:** Before building or encrypting secrets, replace `keys/bali.pub` with your own SSH login public key and replace the age recovery recipient in `.sops.yaml` with your own. The bundled public keys belong to the maintainer. This is a public personal baseline, not a standalone distribution: guest evaluation requires access to the private `my-home` input or a compatible replacement.
+> **For other operators:** Before building or encrypting secrets, replace `keys/bali.pub` with your own SSH login public key and replace the age recovery recipient in `.sops.yaml` with your own. The bundled public keys belong to the maintainer. This is a public personal baseline, not a standalone distribution: the baseline flake pins the private `my-home` input, so guest evaluation requires access to it or a compatible fork (even when `home = false`, since the input is still fetched).
 
 Create a separate guest checkout from GitHub:
 
@@ -25,7 +25,7 @@ nix flake init -t 'github:a-bali/nix-lxc-base#proxmox-lxc'
 
 This copies `flake.nix`, `.sops.yaml`, `keys/bali.pub`, and a guest `README.md`. No private key, encrypted secrets, or built image is copied.
 
-In `flake.nix`, set `name` to the guest name, review `system.stateVersion`, and keep `machine-base` pointed at `github:a-bali/nix-lxc-base` unless you are using a fork. Use that guest name in the deployment commands. Leave `deployHost = null` until you know the CT’s address.
+In `flake.nix`, set `name` to the guest name, review `stateVersion` (and `home`), and keep `machine-base` pointed at `github:a-bali/nix-lxc-base` unless you are using a fork. Use that guest name in the deployment commands. Leave `deployHost = null` until you know the CT’s address.
 
 Run `nix flake lock` in the guest checkout and keep that lockfile under version control. The guest imports the shared modules and deployment launcher from its pinned baseline; it does not need copies of the baseline’s `modules/` or `scripts/` directories.
 

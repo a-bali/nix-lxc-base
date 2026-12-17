@@ -1,4 +1,4 @@
-# Keep the operator recovery recipient. `make secrets` adds this CT's recipient.
+# Keep the operator recovery recipient; `nix run .#enroll-secrets -- bali@GUEST` adds this guest's recipient.
 creation_rules:
   - path_regex: ^secrets\.yaml$
     age: age1n75rcl4gyackq48etjn3wwx05e5zlzr5g77n0kg09mnu69hmz3ws2ludel
