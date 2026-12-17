@@ -19,6 +19,8 @@ let
   backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
   backupName = name: "app-${name}";
   statePath = name: cfg.apps.${name}.state.hostPath;
+  stateRelativePath = types.addCheck (types.strMatching "[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+    (path: lib.all (part: part != "." && part != "..") (lib.splitString "/" path));
   backupRuntime = name: "/run/restic-backups-${backupName name}";
   sqliteBackup = "${pkgs.python3}/bin/python3 ${./sqlite-backup.py}";
   backupJob = name: app: { ... }: {
@@ -58,7 +60,7 @@ let
     iifname "${bridge name}" oifname "${cfg.uplink}" accept
     ${lib.optionalString shared ''iifname "${bridge name}" oifname "${bridge name}" accept''}
   '') bridges);
-  # Preserve native nested Quadlet definitions; network names are the one convenience rewrite.
+  # Extend native Quadlet definitions with managed state, networking, and secrets.
   mkContainer = name: app:
     let
       raw = app.quadlet;
@@ -69,6 +71,9 @@ let
       stateDir = statePath name;
       mounts = secretVolumes app;
       unit = raw.unitConfig or { };
+      stateCondition = key: paths: lib.optionalAttrs (paths != [ ]) {
+        ${key} = lib.toList (unit.${key} or [ ]) ++ map (path: "${stateDir}/${path}") paths;
+      };
       service = raw.serviceConfig or { };
       prepareState = pkgs.writeShellScript "${name}-prepare-state" ''
         dir=${lib.escapeShellArg stateDir}
@@ -84,7 +89,8 @@ let
     in raw // {
       unitConfig = unit // lib.optionalAttrs managed {
         RequiresMountsFor = lib.concatStringsSep " " (lib.toList (unit.RequiresMountsFor or [ ]) ++ [ stateDir ]);
-      };
+      } // stateCondition "ConditionPathExists" app.state.requiredFiles
+        // stateCondition "ConditionPathIsDirectory" app.state.requiredDirectories;
       containerConfig = cc // {
         pull = cc.pull or (mkDefault "missing");
         noNewPrivileges = cc.noNewPrivileges or (mkDefault true);
@@ -196,6 +202,18 @@ in
               type = types.strMatching "(/[A-Za-z0-9._-]+)+";
               default = "/var/lib/apps/${name}";
               description = "Host directory for managed state. Override independently of the app, unit, and backup names.";
+            };
+            requiredFiles = mkOption {
+              type = types.listOf stateRelativePath;
+              default = [ ];
+              example = [ "db.json" "credentials/secret" ];
+              description = "Paths relative to the managed host directory that must exist for the unit to start (ConditionPathExists).";
+            };
+            requiredDirectories = mkOption {
+              type = types.listOf stateRelativePath;
+              default = [ ];
+              example = [ "rec" ];
+              description = "Paths relative to the managed host directory that must be directories for the unit to start (ConditionPathIsDirectory).";
             };
             owner = mkOption {
               type = types.str;
@@ -337,6 +355,8 @@ in
           message = "App ${name}: a Caddy route requires a nonzero port and a network other than none."; }
         { assertion = (app.quadlet.rawConfig or null) == null;
           message = "App ${name}: use structured Quadlet settings here; rawConfig bypasses managed networking and state."; }
+        { assertion = app.state.mount != null || (app.state.requiredFiles == [ ] && app.state.requiredDirectories == [ ]);
+          message = "App ${name}: state.requiredFiles and state.requiredDirectories require state.mount."; }
         { assertion = app.proxy.aliases == [ ] || app.proxy.port != null;
           message = "App ${name}: proxy.aliases requires proxy.port."; }
         { assertion = lib.all (env: builtins.match "[A-Za-z_][A-Za-z0-9_]*" env != null)
