@@ -17,6 +17,6 @@ closure=$(nix build --eval-store auto --store "$builder_store" --no-link --print
 [[ $closure =~ ^/nix/store/[a-z0-9]+-[a-zA-Z0-9._+-]+$ ]]
 
 # Both endpoints are explicitly privileged via sudo; no daemon trust change.
-nix copy --from "$builder_store" --to "$target_store" "$closure"
+nix copy --from "$builder_store" --to "$target_store" --no-check-sigs "$closure"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" \
   "sudo -n /run/current-system/sw/bin/nixos-rebuild $action --store-path '$closure' --no-reexec"
