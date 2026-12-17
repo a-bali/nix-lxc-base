@@ -18,7 +18,7 @@ let
   proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
   backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
   backupName = name: "app-${name}";
-  statePath = name: "/var/lib/${name}";
+  statePath = name: cfg.apps.${name}.state.hostPath;
   backupRuntime = name: "/run/restic-backups-${backupName name}";
   sqliteBackup = "${pkgs.python3}/bin/python3 ${./sqlite-backup.py}";
   backupJob = name: app: { ... }: {
@@ -144,7 +144,7 @@ in
     };
     apps = mkOption {
       default = { };
-      type = types.attrsOf (types.submodule {
+      type = types.attrsOf (types.submodule ({ name, ... }: {
         options = {
           quadlet = mkOption {
             type = types.attrsOf types.anything;
@@ -190,7 +190,12 @@ in
             mount = mkOption {
               type = types.nullOr (types.strMatching "/[^:[:space:]]+");
               default = null;
-              description = "Container path for managed /var/lib/<app> state, or null to leave state unmanaged.";
+              description = "Container path for managed state, or null to leave state unmanaged.";
+            };
+            hostPath = mkOption {
+              type = types.strMatching "(/[A-Za-z0-9._-]+)+";
+              default = "/var/lib/apps/${name}";
+              description = "Host directory for managed state. Override independently of the app, unit, and backup names.";
             };
             owner = mkOption {
               type = types.str;
@@ -281,7 +286,7 @@ in
             };
           };
         };
-      });
+      }));
       description = "Apps with optional Caddy routes.";
     };
   };
@@ -292,6 +297,13 @@ in
         message = "machineBase.containers.backup.repositoryBase must be a nonempty repository prefix, not /; use app backup settings for a complete repository."; }
       { assertion = lib.all isLabel (lib.attrNames cfg.apps);
         message = "Quadlet app names must be lowercase DNS labels."; }
+      { assertion = let
+          paths = lib.mapAttrsToList (name: _: statePath name)
+            (lib.filterAttrs (_: app: app.state.mount != null) cfg.apps);
+        in lib.unique paths == paths && lib.all (path:
+          !(builtins.elem "." (lib.splitString "/" path))
+          && !(builtins.elem ".." (lib.splitString "/" path))) paths;
+        message = "Managed state host paths must be distinct and must not contain . or .. segments."; }
       { assertion = lib.all (name: isLabel name && !(lib.hasPrefix "private-" name)
           && !(builtins.elem name [ "host" "none" ])) (lib.attrNames cfg.networks);
         message = "Shared network names must be lowercase DNS labels, excluding host, none and private-* (reserved)."; }
@@ -340,6 +352,8 @@ in
             && (builtins.isBool autoStart || builtins.isString autoStart);
           message = "App ${name}: quadlet must use attrset containerConfig/unitConfig/serviceConfig/quadletConfig and bool or string autoStart."; }
       ]) cfg.apps);
+
+    systemd.tmpfiles.rules = [ "d /var/lib/apps 0755 root root -" ];
 
     services.restic.backups = lib.mapAttrs' (name: app:
       lib.nameValuePair (backupName name) (backupJob name app)) backedUp;
