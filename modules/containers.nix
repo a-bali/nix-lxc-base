@@ -131,6 +131,11 @@ in
       default = [ ];
       description = "Additional TCP listener ports reserved by guest services. Managed app backends and publications may not use them.";
     };
+    imagePrune.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Weekly cleanup of unused local Podman images created more than seven days ago.";
+    };
     backup = {
       repositoryBase = mkOption {
         type = types.nullOr types.str;
@@ -393,7 +398,22 @@ in
       postStop = lib.mkAfter ''
         ${sqliteBackup} --cleanup ${lib.escapeShellArg "${backupRuntime name}/sqlite"}
       '';
-    }) (lib.filterAttrs (_: app: app.backup.enableSqlite) backedUp);
+    }) (lib.filterAttrs (_: app: app.backup.enableSqlite) backedUp) // {
+      machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
+        description = "Prune unused Podman images older than seven days";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${lib.getExe config.virtualisation.podman.package} image prune --all --force --filter until=168h";
+        };
+      };
+    };
+    systemd.timers.machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "weekly";
+        Persistent = true;
+      };
+    };
 
     networking.nftables.enable = true;
     networking.firewall = {
