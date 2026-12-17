@@ -17,11 +17,17 @@ let
   proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
   backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
   backupName = name: "app-${name}";
+  statePath = name: "/var/lib/${name}";
+  backupRuntime = name: "/run/restic-backups-${backupName name}";
+  sqliteBackup = "${pkgs.python3}/bin/python3 ${./sqlite-backup.py}";
   backupJob = name: app: { ... }: {
     imports = [ cfg.backup.defaults app.backup.settings ];
     repository = mkIf (cfg.backup.repositoryBase != null)
       (mkDefault "${lib.removeSuffix "/" cfg.backup.repositoryBase}/${name}");
-    paths = mkIf (app.state.mount != null) (mkDefault [ "/var/lib/${name}" ]);
+    paths = mkIf (app.state.mount != null) (mkDefault [ (statePath name) ]);
+    extraBackupArgs = lib.optionals app.backup.enableSqlite [
+      "--exclude-file=${backupRuntime name}/sqlite/excludes"
+    ];
   };
   backendPort = name: app: if isHost app then app.proxy.port else
     20000 + lib.mod (lib.fromHexString (shortHash name)) 20000;
@@ -54,7 +60,7 @@ let
       nets = appNetworks name app;
       onBridge = !(builtins.elem nets [ [ "host" ] [ "none" ] ]);
       managed = app.state.mount != null;
-      stateDir = "/var/lib/${name}";
+      stateDir = statePath name;
       unit = raw.unitConfig or { };
       service = raw.serviceConfig or { };
       prepareState = pkgs.writeShellScript "${name}-prepare-state" ''
@@ -133,6 +139,19 @@ in
           };
           backup = {
             enable = lib.mkEnableOption "a Restic backup for this app";
+            enableSqlite = lib.mkEnableOption "online SQLite copies instead of live databases and their sidecars";
+            sqliteDatabases = mkOption {
+              type = types.listOf types.str;
+              default = [ "**/*.db" "**/*.sqlite3" ];
+              example = [ "db.sqlite3" "indexer/*.db" "collections/**/tasks?.sqlite3" ];
+              description = ''
+                SQLite database paths or shell-style globs relative to managed state.
+                Use ** to recurse. When enableSqlite is set, back up checked online
+                sibling copies named <stem>-backup<extension> instead of the matched live
+                databases and their sidecars. Literal paths must exist; globs may
+                individually be unmatched, but at least one database must match.
+              '';
+            };
             settings = mkOption {
               type = types.deferredModule;
               default = { };
@@ -194,7 +213,13 @@ in
     ] ++ lib.mapAttrsToList (name: _: let job = config.services.restic.backups.${backupName name}; in {
       assertion = (job.paths != null && job.paths != [ ]) || job.dynamicFilesFrom != null || job.command != [ ];
       message = "App ${name}: backup requires paths, dynamicFilesFrom, or command; configure backup.settings if there is no managed state.";
-    }) backedUp ++ lib.concatLists (lib.mapAttrsToList (name: app:
+    }) backedUp ++ lib.mapAttrsToList (name: app: {
+      assertion = !app.backup.enableSqlite || (app.backup.enable && app.state.mount != null
+        && app.backup.sqliteDatabases != [ ] && config.services.restic.backups.${backupName name}.command == [ ]
+        && config.services.restic.backups.${backupName name}.paths != null
+        && builtins.elem (statePath name) config.services.restic.backups.${backupName name}.paths);
+      message = "App ${name}: enableSqlite requires backup.enable, managed state in backup paths, and database patterns (not command mode).";
+    }) cfg.apps ++ lib.concatLists (lib.mapAttrsToList (name: app:
       let
         nets = app.quadlet.containerConfig.networks or [ ];
         special = builtins.elem nets [ [ "host" ] [ "none" ] ];
@@ -211,6 +236,23 @@ in
 
     services.restic.backups = lib.mapAttrs' (name: app:
       lib.nameValuePair (backupName name) (backupJob name app)) backedUp;
+
+    # ExecStopPost cleans up sibling copies even when preparation or Restic fails.
+    # The private runtime directory holds only path lists and cleanup metadata.
+    systemd.services = lib.mapAttrs' (name: app: lib.nameValuePair "restic-backups-${backupName name}" {
+      unitConfig.RequiresMountsFor = statePath name;
+      serviceConfig = {
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = false;
+      };
+      preStart = lib.mkBefore ''
+        ${sqliteBackup} ${lib.escapeShellArgs
+          ([ (statePath name) "${backupRuntime name}/sqlite" ] ++ app.backup.sqliteDatabases)}
+      '';
+      postStop = lib.mkAfter ''
+        ${sqliteBackup} --cleanup ${lib.escapeShellArg "${backupRuntime name}/sqlite"}
+      '';
+    }) (lib.filterAttrs (_: app: app.backup.enableSqlite) backedUp);
 
     networking.nftables.enable = true;
     networking.firewall = {
