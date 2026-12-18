@@ -25,7 +25,7 @@ mkdir -p artifacts &&
 scp "nix-builder@orb:$image/tarball/nixos-*-x86_64-linux.tar.xz" artifacts/
 ```
 
-The bootstrap image is for a **fresh CT**, not for restoring an enrolled guest. Its password option stays disabled even if the deployable configuration later enables it.
+The bootstrap image is for a **fresh CT**, not for restoring an enrolled guest. Its password option stays disabled even if the deployable configuration later enables it. The bootstrap login shell is Bash; the full configuration defaults to Fish. This prevents Fish from creating a starter `~/.config/fish/config.fish` before the first Home Manager deployment.
 
 ## 2. Create and boot the CT on Proxmox
 

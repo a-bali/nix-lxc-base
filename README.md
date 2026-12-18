@@ -5,7 +5,7 @@ A shared NixOS baseline and flake template for headless x86_64 Proxmox LXC guest
 ## What the baseline provides
 
 - Proxmox-managed hostname and networking, with defaults for a privileged CT.
-- The `bali` admin account with Fish, passwordless sudo, and SSH public-key access. Root SSH is disabled; password SSH is an optional per-guest SOPS setting.
+- The `bali` admin account with Bash in the bootstrap image and Fish in the deployed configuration, passwordless sudo, and SSH public-key access. Root SSH is disabled; password SSH is an optional per-guest SOPS setting.
 - UTC system time and Budapest time in `bali`’s Fish sessions, plus optional shared Home Manager shell, tmux, and Linux settings.
 - Nix store optimisation and weekly garbage collection, ordinary NixOS help and tools, and deployment via deploy-rs or an OrbStack builder.
 

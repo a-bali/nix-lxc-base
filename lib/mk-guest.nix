@@ -39,7 +39,13 @@ let
     } ];
   };
   guest = mkGuest (lib.optional home homeModule ++ modules ++ [ guestConfig ]);
-  bootstrap = mkGuest bootstrapModules;
+  bootstrap = mkGuest ([
+    ({ lib, pkgs, ... }: {
+      # Fish seeds ~/.config/fish/config.fish on first run, which can block
+      # the first Home Manager activation. Beat the baseline shell default.
+      users.users.bali.shell = lib.mkOverride 800 pkgs.bashInteractive;
+    })
+  ] ++ bootstrapModules);
 in
 {
   nixosConfigurations.${name} = guest;
