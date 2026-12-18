@@ -277,7 +277,26 @@ For SQLite in managed state, set `backup.enableSqlite = true;` alongside `backup
 
 The job uses SQLite's online backup API (including committed WAL data), checks each standalone copy, and generates exact exclusions for the matched live DBs and their `-wal`, `-shm`, and `-journal` sidecars. Each copy lives beside its source as `<stem>-backup<extension>` until the post-stop hook removes it, even after a failed backup. Budget for the full size of all matched databases on the state filesystem. Discovery skips the `-backup` stem suffix; a pre-existing file at the destination makes the job fail rather than overwrite it. After an abrupt host shutdown, inspect any leftover copy or `.restic-sqlite-*` temporary directory before removing it and retrying. Do not exclude the generated copy paths in custom Restic exclusions.
 
-When restoring, stage the entire Restic snapshot separately. The DB copies are in their original directories under `var/lib/<app>/`. Rename them in place (e.g. `indexer/foo-backup.db` → `indexer/foo.db`) before starting the app. Do not mix restored databases with old SQLite sidecars. Each database is consistent on its own; separate databases and live files are not a single point-in-time snapshot. For other engines use an application-supported snapshot or database dump. Arrange mount dependencies for externally mounted sources and test recovery.
+When restoring SQLite, stage the entire Restic snapshot separately. The DB copies are in their original directories under `var/lib/<app>/`. Rename them in place (e.g. `indexer/foo-backup.db` → `indexer/foo.db`) before starting the app. Do not mix restored databases with old SQLite sidecars. Each database is consistent on its own; separate databases and live files are not a single point-in-time snapshot.
+
+### Native PostgreSQL
+
+Enable `services.postgresql` on the guest and configure its version, extensions, listener, authentication and runtime credentials there. For an app, set:
+
+```nix
+machineBase.containers.apps.bookorbit = {
+  postgresql.enable = true;
+  # postgresql.name = "bookorbit"; # optional; defaults to the app key
+  backup.enable = true;
+  backup.enablePostgres = true;
+};
+```
+
+This ensures one database and same-named owner role via the native NixOS module. Renaming or disabling the options does not delete the old database or role. The app still needs its own connection settings; this does not open a port, install per-database extensions, or create a password. Clients on Podman bridges need a separately configured route to PostgreSQL.
+
+`enablePostgres` requires a root Restic file job with the managed state directory in `paths`. It can be combined with `enableSqlite`. The job needs the default `/run/postgresql` Unix socket and peer access for the `postgres` OS user. Before Restic runs, `pg_dump` writes a custom-format archive to `/var/lib/machine-base-postgres-backups/app-<app>/database.dump`, outside the container mount. Budget disk space on that filesystem for the dump. Keep this archive out of Restic exclusion rules and verify it's present in the first snapshot. Systemd cleans up after success or failure. After a crash, a leftover staging directory blocks the next backup: inspect it with the job stopped and remove it manually before retrying. Do not remove live staging files.
+
+To recover, restore the Restic snapshot into a separate directory and use `pg_restore --list` to inspect `var/lib/machine-base-postgres-backups/app-<app>/database.dump`. Test `pg_restore --exit-on-error` into a scratch database first, with role and extension prerequisites in place. The archive does not include cluster roles or credentials; prepare those separately and recover SOPS keys and secrets independently. The dump is transactionally consistent, but it does not represent an atomic snapshot with the live app files. Arrange a write freeze if recovery requires a synchronized database and file snapshot.
 
 ### Run and restore
 

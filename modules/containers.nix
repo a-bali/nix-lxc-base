@@ -17,21 +17,28 @@ let
     // lib.mapAttrs (_: _: true) cfg.networks;
   proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
   backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
+  postgresApps = lib.filterAttrs (_: app: app.postgresql.enable) cfg.apps;
+  postgresBackups = lib.filterAttrs (_: app: app.backup.enablePostgres) backedUp;
+  postgresNames = lib.mapAttrsToList (_: app: app.postgresql.name) postgresApps;
+  postgresStageRoot = "/var/lib/machine-base-postgres-backups";
+  postgresStage = name: "${postgresStageRoot}/${backupName name}";
   backupName = name: "app-${name}";
   statePath = name: cfg.apps.${name}.state.hostPath;
   stateRelativePath = types.addCheck (types.strMatching "[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
     (path: lib.all (part: part != "." && part != "..") (lib.splitString "/" path));
   backupRuntime = name: "/run/restic-backups-${backupName name}";
   sqliteBackup = "${pkgs.python3}/bin/python3 ${./sqlite-backup.py}";
+  postgresBackup = "${pkgs.bash}/bin/bash ${./postgres-backup.sh}";
   backupJob = name: app: { ... }: {
     imports = [ cfg.backup.defaults app.backup.settings ];
     repository = mkIf (cfg.backup.repositoryBase != null)
       (mkDefault "${lib.removeSuffix "/" cfg.backup.repositoryBase}/${name}");
     paths = mkIf (app.state.mount != null) (mkDefault [ (statePath name) ]);
-    # Added at normal priority (not mkDefault) so app additions are appended
-    # alongside the generated exclusion instead of replacing it.
+    # Keep generated file lists alongside app-provided Restic flags.
     extraBackupArgs = lib.optionals app.backup.enableSqlite [
       "--exclude-file=${backupRuntime name}/sqlite/excludes"
+    ] ++ lib.optionals app.backup.enablePostgres [
+      "--files-from-verbatim=${backupRuntime name}/postgres-includes"
     ];
   };
   backendPort = name: app: if isHost app then app.proxy.port else
@@ -169,8 +176,17 @@ in
               it bypasses managed networking and state.
             '';
           };
+          postgresql = {
+            enable = lib.mkEnableOption "a database and owner role on the guest's native PostgreSQL instance";
+            name = mkOption {
+              type = types.strMatching "[a-z_][a-z0-9_-]{0,62}";
+              default = name;
+              description = "Name shared by the PostgreSQL database and its owner role; override if the app key is not a suitable SQL identifier.";
+            };
+          };
           backup = {
             enable = lib.mkEnableOption "a Restic backup for this app";
+            enablePostgres = lib.mkEnableOption "a native PostgreSQL dump alongside this app's managed state";
             enableSqlite = lib.mkEnableOption "online SQLite copies instead of live databases and their sidecars";
             sqliteDatabases = mkOption {
               type = types.listOf types.str;
@@ -320,6 +336,16 @@ in
         message = "machineBase.containers.backup.repositoryBase must be a nonempty repository prefix, not /; use app backup settings for a complete repository."; }
       { assertion = lib.all isLabel (lib.attrNames cfg.apps);
         message = "Quadlet app names must be lowercase DNS labels."; }
+      { assertion = postgresApps == { } || config.services.postgresql.enable;
+        message = "App PostgreSQL databases require services.postgresql.enable on the guest."; }
+      { assertion = lib.unique postgresNames == postgresNames && lib.all (name:
+          !(lib.hasPrefix "pg_" name) && !(builtins.elem name [ "postgres" "template0" "template1" "public" ])) postgresNames;
+        message = "App PostgreSQL database and role names must be distinct and cannot use reserved names."; }
+      { assertion = postgresBackups == { } || lib.all (app:
+          let path = app.state.hostPath; in app.state.mount == null || (
+            path != postgresStageRoot && !(lib.hasPrefix "${path}/" postgresStageRoot)
+            && !(lib.hasPrefix "${postgresStageRoot}/" path))) (lib.attrValues cfg.apps);
+        message = "Managed app state must not overlap the private PostgreSQL backup staging directory."; }
       { assertion = let
           paths = lib.mapAttrsToList (name: _: statePath name)
             (lib.filterAttrs (_: app: app.state.mount != null) cfg.apps);
@@ -347,6 +373,12 @@ in
         && config.services.restic.backups.${backupName name}.paths != null
         && builtins.elem (statePath name) config.services.restic.backups.${backupName name}.paths);
       message = "App ${name}: enableSqlite requires backup.enable, managed state in backup paths, and database patterns (not command mode).";
+    }) cfg.apps ++ lib.mapAttrsToList (name: app: {
+      assertion = !app.backup.enablePostgres || (app.backup.enable && app.postgresql.enable
+        && app.state.mount != null && (let job = config.services.restic.backups.${backupName name}; in
+          job.user == "root" && job.command == [ ] && job.paths != null
+          && builtins.elem (statePath name) job.paths));
+      message = "App ${name}: enablePostgres requires backup.enable, postgresql.enable, a root Restic file job, and managed state in its backup paths.";
     }) cfg.apps ++ lib.concatLists (lib.mapAttrsToList (name: app:
       let
         nets = app.quadlet.containerConfig.networks or [ ];
@@ -378,35 +410,64 @@ in
           message = "App ${name}: quadlet must use attrset containerConfig/unitConfig/serviceConfig/quadletConfig and bool or string autoStart."; }
       ]) cfg.apps);
 
-    systemd.tmpfiles.rules = [ "d /var/lib/apps 0755 root root -" ];
+    systemd.tmpfiles.rules = [ "d /var/lib/apps 0755 root root -" ]
+      ++ lib.optional (postgresBackups != { }) "d ${postgresStageRoot} 0700 root root -";
+
+    services.postgresql = mkIf (postgresApps != { }) {
+      ensureDatabases = postgresNames;
+      ensureUsers = map (name: { inherit name; ensureDBOwnership = true; }) postgresNames;
+    };
 
     services.restic.backups = lib.mapAttrs' (name: app:
       lib.nameValuePair (backupName name) (backupJob name app)) backedUp;
 
-    # ExecStopPost cleans up sibling copies even when preparation or Restic fails.
-    # The private runtime directory holds only path lists and cleanup metadata.
-    systemd.services = lib.mapAttrs' (name: app: lib.nameValuePair "restic-backups-${backupName name}" {
-      unitConfig.RequiresMountsFor = statePath name;
-      serviceConfig = {
-        RuntimeDirectoryMode = "0700";
-        RuntimeDirectoryPreserve = false;
-      };
-      preStart = lib.mkBefore ''
-        ${sqliteBackup} ${lib.escapeShellArgs
-          ([ (statePath name) "${backupRuntime name}/sqlite" ] ++ app.backup.sqliteDatabases)}
-      '';
-      postStop = lib.mkAfter ''
-        ${sqliteBackup} --cleanup ${lib.escapeShellArg "${backupRuntime name}/sqlite"}
-      '';
-    }) (lib.filterAttrs (_: app: app.backup.enableSqlite) backedUp) // {
-      machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
-        description = "Prune unused Podman images older than seven days";
+    # ExecStopPost runs even when preparation or Restic fails. Keep generated
+    # cleanup separate from app cleanup so an error in one doesn't prevent the other.
+    systemd.services = lib.mkMerge [
+      (lib.mapAttrs' (name: app: lib.nameValuePair "restic-backups-${backupName name}" {
+        unitConfig.RequiresMountsFor = [ (statePath name) ];
         serviceConfig = {
-          Type = "oneshot";
-          ExecStart = "${lib.getExe config.virtualisation.podman.package} image prune --all --force --filter until=168h";
+          RuntimeDirectoryMode = "0700";
+          RuntimeDirectoryPreserve = false;
         };
-      };
-    };
+        preStart = lib.mkBefore ''
+          ${sqliteBackup} ${lib.escapeShellArgs
+            ([ (statePath name) "${backupRuntime name}/sqlite" ] ++ app.backup.sqliteDatabases)}
+        '';
+        postStop = lib.mkAfter ''
+          ${sqliteBackup} --cleanup ${lib.escapeShellArg "${backupRuntime name}/sqlite"}
+        '';
+      }) (lib.filterAttrs (_: app: app.backup.enableSqlite) backedUp))
+      (lib.mapAttrs' (name: app: lib.nameValuePair "restic-backups-${backupName name}" {
+        requires = [ "postgresql-setup.service" ];
+        after = [ "postgresql-setup.service" ];
+        unitConfig.RequiresMountsFor = [ postgresStageRoot ] ++ lib.optional (!app.backup.enableSqlite) (statePath name);
+        path = [ pkgs.coreutils pkgs.util-linux ];
+        serviceConfig = {
+          RuntimeDirectoryMode = "0700";
+          RuntimeDirectoryPreserve = false;
+          ExecStopPost = lib.mkBefore [
+            "${postgresBackup} cleanup ${lib.escapeShellArgs [ (postgresStage name) (backupRuntime name) ]}"
+          ];
+        };
+        preStart = lib.mkBefore ''
+          ${postgresBackup} prepare ${lib.escapeShellArgs [
+            (postgresStage name) (backupRuntime name) (statePath name) app.postgresql.name
+            "/run/postgresql" (toString config.services.postgresql.settings.port)
+            "${config.services.postgresql.finalPackage}/bin/pg_dump"
+          ]}
+        '';
+      }) postgresBackups)
+      {
+        machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
+          description = "Prune unused Podman images older than seven days";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe config.virtualisation.podman.package} image prune --all --force --filter until=168h";
+          };
+        };
+      }
+    ];
     systemd.timers.machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
       wantedBy = [ "timers.target" ];
       timerConfig = {
