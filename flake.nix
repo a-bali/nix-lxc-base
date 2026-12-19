@@ -37,6 +37,7 @@
           sops-nix.nixosModules.sops
           ./modules/ingress.nix
           ./modules/containers.nix
+          ./modules/sftp-backup.nix
         ];
       };
       homeModule = {

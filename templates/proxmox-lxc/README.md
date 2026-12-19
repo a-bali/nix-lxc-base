@@ -150,7 +150,7 @@ machineBase.containers = {
 - `environmentSecrets` maps container environment variable names to top-level SOPS keys. The module declares each secret, renders the `<app>-env` template with mode `0400`, appends it to `containerConfig.environmentFiles`, and adds `<app>.service` to both the secret and template `restartUnits`. Secret permissions can still be set directly under `sops.secrets.<key>`. Avoid defining a manual `sops.templates."<app>-env"` for the same app.
 - `secretFiles` mounts SOPS secrets read-only into the container, keyed by top-level SOPS key. Each entry’s `path` defaults to `/run/<secret>`; optional `owner`, `group`, `uid`, `gid`, and `mode` fields are passed to the corresponding `sops.secrets.<secret>` options. The module declares the secret and adds the app service to its `restartUnits`. Set the app’s own environment variable to the mounted path (for example `ENCRYPTION_KEY_FILE = "/run/pocket-id-encryption-key"`). Use manual `sops.templates` for transformed file contents.
 - By default each app gets a private bridge. Apps that join the same named bridge reach each other by **app name** and container port without publishing it. Shared bridges allow mutual traffic and outbound access; they are not per-port ACLs. `networks = [ "none" ];` disables container networking.
-- `proxy.port` adds an HTTPS route. `proxy.name` changes only the DNS label. `proxy.aliases` adds extra hostnames to the same route and ACME certificate; entries are hostname strings or `{ host; mode = "copy" | "proxy" | "redirect"; extraConfig; }` objects. `copy` copies the primary host's effective Caddy config, `proxy` proxies directly to the route port, and `redirect` redirects to the primary host; `extraConfig` overrides the alias config. A bridged backend gets a deterministic loopback port; collisions with managed or reserved TCP ports fail evaluation. List additional native TCP listeners (for example SMTP) in `machineBase.containers.reservedTCPPorts`. With `networks = [ "host" ];`, the app must bind its HTTP server to `127.0.0.1` itself. Host mode cannot be combined with bridge membership or port publishing.
+- `proxy.port` adds an HTTPS route. `proxy.name` changes only the DNS label. `proxy.aliases` adds extra hostnames to the same route and ACME certificate; entries are hostname strings or `{ host; mode = "copy" | "proxy" | "redirect"; extraConfig; }` objects. `copy` copies the primary host's effective Caddy config, `proxy` proxies directly to the route port, and `redirect` redirects to the primary host; `extraConfig` overrides the alias config. For the common "public canonical name, guest hostname redirects to it" shape, set `proxy.canonicalHost = "app.example.com";` instead of a manual Caddy `mkForce` redirect plus a proxy alias: the primary `<route>.<domain>` host then 308-redirects to the canonical host and the canonical host proxies to the backend (`proxy.canonicalExtraConfig` overrides that generated proxy config, e.g. for path matchers). A bridged backend gets a deterministic loopback port; collisions with managed or reserved TCP ports fail evaluation. List additional native TCP listeners (for example SMTP) in `machineBase.containers.reservedTCPPorts`. With `networks = [ "host" ];`, the app must bind its HTTP server to `127.0.0.1` itself. Host mode cannot be combined with bridge membership or port publishing.
 - For a direct publication use native `publishPorts = [ "10.10.10.50:9443:8443/tcp" ];` (explicit IPv4 bind address). A LAN bind intentionally bypasses Caddy: Netavark DNAT traffic is allowed by the NixOS forward chain, so **do not rely on leaving the port out of `allowedTCPPorts` to block it**. Use `127.0.0.1` for guest-local access.
 - Point the app DNS names (or a wildcard DNS record) at the guest. NixOS requests an ACME DNS-01 certificate for the configured names, not a wildcard certificate. Put a zone-scoped `cloudflare_dns_token` in the guest’s encrypted `secrets.yaml` and set `sops.defaultSopsFile` to it (the template already does this). Ingress registers the secret and passes its runtime file to ACME; routes require the encrypted file. No public forwarding is needed. Caddy logs JSON requests without headers or query strings; paths remain visible. Override `services.caddy.virtualHosts."status.guest.example.com".logFormat` for apps with path credentials.
 - To proxy a native service without Podman, import `machine-base.nixosModules.ingress` and set `machineBase.ingress.routes.<label> = <port>;`; optional extra hosts go in `machineBase.ingress.aliases` as `{ host; route; mode; extraConfig; }` entries, where `route` names an existing route label and `mode` defaults to `copy`. The service must listen on guest loopback. The containers module already imports ingress.
@@ -167,31 +167,23 @@ First create the encrypted secrets with `sops edit secrets.yaml`. Declare at lea
 
 ### Machine defaults and SFTP
 
-For example, in the deployable guest's module:
+The containers module ships SFTP backup defaults; a guest only supplies its account, schedule, and the backup host's verified public key:
 
 ```nix
-{ config, lib, ... }: {
-  sops.secrets.restic_password = { mode = "0400"; };
-
-  machineBase.containers.backup = {
-    repositoryBase = "sftp:backup@backup-host:/backups/my-guest";
-    # These are native services.restic.backups options. Use mkDefault on
-    # each machine-wide definition so an app can override it normally.
-    defaults = {
-      passwordFile = lib.mkDefault config.sops.secrets.restic_password.path;
-      timerConfig.OnCalendar = lib.mkDefault "daily";
-      timerConfig.Persistent = lib.mkDefault true;
-      timerConfig.RandomizedDelaySec = lib.mkDefault "30min";
-      # Explicitly opt in only after preparing the repository location:
-      # initialize = lib.mkDefault true;
-      # Optional retention, off by default:
-      # pruneOpts = lib.mkDefault [ "--keep-daily 7" "--keep-weekly 4" ];
-    };
+{
+  machineBase.containers.backup.sftp = {
+    enable = true;
+    user = "backup-my-guest"; # SFTP-only account on the backup host
+    host = "backup-host"; # default "nas"
+    repoPath = "/backups/my-guest"; # default "/repo" (inside the SFTP chroot)
+    onCalendar = "*-*-* 04:00:00 UTC"; # default shown
+    randomizedDelay = "1h"; # default shown; spreads the per-app timers
+    hostKey = "ssh-ed25519 AAAA..."; # optional; sets programs.ssh.knownHosts.<host>
   };
 }
 ```
 
-This produces, for example, `sftp:backup@backup-host:/backups/my-guest/dashboard`. Prepare the server-side parent directory and permissions. The job runs as root by default: SSH uses **root's on-guest** configuration and normal identity selection, not the operator's Mac key. Provision and verify the server's host key in root's known-hosts file before running a backup. Do not disable SSH host-key checking.
+This declares the `restic_password` and `restic_sftp_key` SOPS secrets (mode `0400`), derives `repositoryBase = "sftp:<user>@<host>:<repoPath>"` (so a dashboard app backs up to `sftp:backup-my-guest@backup-host:/backups/my-guest/dashboard`), and sets the native `services.restic.backups` defaults at `mkDefault` priority — `passwordFile`, `initialize`, timer (`OnCalendar`, `Persistent`, `RandomizedDelaySec`), retention `7 daily / 4 weekly / 12 monthly`, and an `sftp.command` using the SOPS key with strict host-key checking — so apps can still override any of them normally in `backup.settings`. Prepare the server-side parent directory and permissions before enabling it. The job runs as root by default: SSH uses **root's on-guest** configuration and normal identity selection, not the operator's Mac key. Verify the server's host key before running a backup (`hostKey` above, or root's known-hosts file). Do not disable SSH host-key checking. For a non-SFTP backend (or different secret names), skip `backup.sftp` and set `machineBase.containers.backup.repositoryBase`/`defaults` manually as before.
 
 To use a particular SOPS-managed private key instead, declare `sops.secrets.backup_ssh_key = { mode = "0400"; };` and add this native option to `defaults` (or to an individual app's `backup.settings`):
 

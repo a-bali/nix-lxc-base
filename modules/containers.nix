@@ -4,6 +4,7 @@ let
   cfg = config.machineBase.containers;
   labelPattern = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
   isLabel = name: builtins.match labelPattern name != null;
+  isHostname = host: lib.all isLabel (lib.splitString "." host) && builtins.stringLength host <= 253;
   aliasType = (import ../lib/ingress-alias.nix { inherit lib; }).type;
   shortHash = name: builtins.substring 0 10 (builtins.hashString "sha256" name);
   bridge = name: "lc${shortHash name}";
@@ -16,6 +17,7 @@ let
   bridges = lib.mapAttrs' (name: _: lib.nameValuePair (privateNet name) false) private
     // lib.mapAttrs (_: _: true) cfg.networks;
   proxied = lib.filterAttrs (_: app: app.proxy.port != null) cfg.apps;
+  canonicalApps = lib.filterAttrs (_: app: app.proxy.canonicalHost != null) proxied;
   backedUp = lib.filterAttrs (_: app: app.backup.enable) cfg.apps;
   postgresApps = lib.filterAttrs (_: app: app.postgresql.enable) cfg.apps;
   postgresBackups = lib.filterAttrs (_: app: app.backup.enablePostgres) backedUp;
@@ -323,6 +325,26 @@ in
                 or redirect), and extraConfig. Requires proxy.port.
               '';
             };
+            canonicalHost = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = ''
+                Canonical public hostname for this route. When set, the primary
+                <route>.<machineBase.ingress.domain> host 308-redirects here
+                and this host reverse-proxies to the backend (like an alias
+                with mode = "proxy"), replacing a manual Caddy redirect plus
+                alias. Requires proxy.port and a non-empty ingress domain.
+              '';
+            };
+            canonicalExtraConfig = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = ''
+                Explicit Caddy extraConfig for canonicalHost; overrides the
+                generated reverse_proxy for it. The primary host still
+                redirects to canonicalHost.
+              '';
+            };
           };
         };
       }));
@@ -396,6 +418,12 @@ in
           message = "App ${name}: state.requiredFiles and state.requiredDirectories require state.mount."; }
         { assertion = app.proxy.aliases == [ ] || app.proxy.port != null;
           message = "App ${name}: proxy.aliases requires proxy.port."; }
+        { assertion = app.proxy.canonicalHost == null
+            || (app.proxy.port != null && config.machineBase.ingress.domain != ""
+              && isHostname app.proxy.canonicalHost
+              && app.proxy.canonicalHost != "${routeLabel name app}.${config.machineBase.ingress.domain}"
+              && !(builtins.elem app.proxy.canonicalHost (map (a: a.host) app.proxy.aliases)));
+          message = "App ${name}: proxy.canonicalHost requires proxy.port, a non-empty ingress domain, and a valid hostname distinct from the primary host and proxy.aliases."; }
         { assertion = lib.all (env: builtins.match "[A-Za-z_][A-Za-z0-9_]*" env != null)
             (lib.attrNames app.environmentSecrets);
           message = "App ${name}: environmentSecrets keys must be valid environment variable names."; }
@@ -513,7 +541,20 @@ in
     }) proxied);
 
     machineBase.ingress.aliases = lib.concatLists (lib.mapAttrsToList (name: app:
-      map (alias: alias // { route = routeLabel name app; }) app.proxy.aliases) proxied);
+      map (alias: alias // { route = routeLabel name app; }) app.proxy.aliases) proxied)
+      ++ lib.mapAttrsToList (name: app: {
+        host = app.proxy.canonicalHost;
+        mode = "proxy";
+        extraConfig = app.proxy.canonicalExtraConfig;
+        route = routeLabel name app;
+      }) canonicalApps;
+
+    # Primary hosts of canonical routes redirect to the canonical hostname;
+    # the canonical hostname itself reaches the backend via the generated alias.
+    services.caddy.virtualHosts = lib.mapAttrs' (name: app:
+      lib.nameValuePair "${routeLabel name app}.${config.machineBase.ingress.domain}" {
+        extraConfig = lib.mkForce "redir https://${app.proxy.canonicalHost}{uri} 308\n";
+      }) canonicalApps;
 
     sops.secrets = lib.mkMerge (lib.concatLists (lib.mapAttrsToList (name: app:
       let
