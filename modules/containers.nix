@@ -2,6 +2,7 @@
 let
   inherit (lib) mkDefault mkIf mkOption types;
   cfg = config.machineBase.containers;
+  podmanExporter = config.services.prometheus.exporters.podman;
   labelPattern = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
   isLabel = name: builtins.match labelPattern name != null;
   isHostname = host: lib.all isLabel (lib.splitString "." host) && builtins.stringLength host <= 253;
@@ -64,7 +65,8 @@ let
     (app: map (m: lib.toInt (builtins.elemAt m 2))
       (builtins.filter (m: validPublish m && builtins.elem (builtins.elemAt m 5) [ null "tcp" ]) (publications app)))
     (lib.attrValues cfg.apps);
-  reservedTcpPorts = lib.unique ([ 80 443 ] ++ config.services.openssh.ports ++ cfg.reservedTCPPorts);
+  reservedTcpPorts = lib.unique ([ 80 443 ] ++ config.services.openssh.ports ++ cfg.reservedTCPPorts
+    ++ lib.optional podmanExporter.enable podmanExporter.port);
   forwardRules = lib.concatStrings (lib.mapAttrsToList (name: shared: ''
     iifname "${bridge name}" oifname "${cfg.uplink}" accept
     ${lib.optionalString shared ''iifname "${bridge name}" oifname "${bridge name}" accept''}
@@ -487,6 +489,12 @@ in
         '';
       }) postgresBackups)
       {
+        prometheus-podman-exporter = mkIf podmanExporter.enable {
+          requires = [ "podman.socket" ];
+          after = [ "podman.socket" ];
+          # The socket is root-equivalent; only the exporter needs access.
+          serviceConfig.SupplementaryGroups = lib.mkForce [ ];
+        };
         machine-base-podman-image-prune = mkIf (cfg.imagePrune.enable && config.virtualisation.podman.enable) {
           description = "Prune unused Podman images older than seven days";
           serviceConfig = {
@@ -519,7 +527,11 @@ in
       dns.openFirewall = mkDefault false;
     };
     virtualisation.containers.containersConf.settings.network.firewall_driver = "nftables";
-    systemd.sockets.podman.wantedBy = lib.mkForce [ ];
+    services.prometheus.exporters.podman.collector.enhanceMetrics = mkDefault true;
+    systemd.sockets.podman = {
+      wantedBy = lib.mkForce (lib.optional podmanExporter.enable "sockets.target");
+      socketConfig.SocketGroup = mkIf podmanExporter.enable (lib.mkForce podmanExporter.group);
+    };
     systemd.user.sockets.podman.wantedBy = lib.mkForce [ ];
 
     virtualisation.quadlet = {
