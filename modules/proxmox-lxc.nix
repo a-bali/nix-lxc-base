@@ -92,6 +92,7 @@ in
     services.prometheus.exporters.node = {
       enable = mkDefault true;
       openFirewall = mkDefault true;
+      enabledCollectors = mkDefault [ "systemd" "processes" ];
     };
 
     services.openssh.enable = mkDefault true;
