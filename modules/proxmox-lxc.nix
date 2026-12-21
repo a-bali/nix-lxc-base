@@ -89,6 +89,11 @@ in
       hashedPasswordFile = mkIf passwordEnabled config.sops.secrets.bali_password.path;
     };
     security.sudo.wheelNeedsPassword = mkDefault false;
+    services.prometheus.exporters.node = {
+      enable = mkDefault true;
+      openFirewall = mkDefault true;
+    };
+
     services.openssh.enable = mkDefault true;
     services.openssh.settings = {
       AllowUsers = mkDefault [ "bali" ];
