@@ -83,6 +83,12 @@ The builder takes its SSH destination from the command line, not `deployHost`. I
 
 Edit the guest configuration and rerun your chosen target for later generations. Run `nix flake update machine-base` to pick up a newer shared baseline, review the lockfile diff, then deploy. You don’t need to repeat enrollment unless the guest’s SOPS identity changes.
 
+### Journal uploads
+
+The deployed guest sends its systemd journal to `http://logcollector.lan:9429/insert/journald`. If the uploader exits, systemd restarts it without a start limit. Use this plain HTTP endpoint only on a trusted network. The bootstrap image does not send logs by default.
+
+To opt out, set `services.journald.upload.enable = false;` in a guest module. To use a different collector, set `services.journald.upload.settings.Upload.URL` instead. After deployment, check the uploader with `systemctl status systemd-journal-upload.service`.
+
 ## 4. Optional: enroll the guest for secrets
 
 The template includes `.sops.yaml` with the operator’s public recovery recipient, not a pre-populated `secrets.yaml`. After the first key-only boot, verify and accept the CT’s Ed25519 host key as described above, then run `nix run .#enroll-secrets -- bali@GUEST` from the guest checkout, replacing `GUEST` with the CT’s IP or SSH hostname. The app comes from the pinned baseline and requires `sops`, Mike Farah `yq` v4, and either `ssh-to-age` on your PATH or Nix to run it. It connects to the address you pass with strict SSH host-key checking. It adds the guest recipient, retains existing recipients, and updates the recipient list of `secrets.yaml` if that file already exists. It does not create secrets, enable password SSH, or deploy. For an existing file, the operator needs a SOPS identity that can already decrypt it.

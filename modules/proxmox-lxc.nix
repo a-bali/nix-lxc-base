@@ -95,6 +95,15 @@ in
       enabledCollectors = mkDefault [ "systemd" "processes" ];
     };
 
+    services.journald.upload = {
+      enable = mkDefault true;
+      settings.Upload.URL = mkDefault "http://logcollector.lan:9429/insert/journald";
+    };
+    # NixOS already sets Restart=always. Never stop retrying at the start limit.
+    systemd.services = mkIf config.services.journald.upload.enable {
+      systemd-journal-upload.unitConfig.StartLimitIntervalSec = mkDefault 0;
+    };
+
     services.openssh.enable = mkDefault true;
     services.openssh.settings = {
       AllowUsers = mkDefault [ "bali" ];

@@ -44,6 +44,8 @@ let
       # Fish seeds ~/.config/fish/config.fish on first run, which can block
       # the first Home Manager activation. Beat the baseline shell default.
       users.users.bali.shell = lib.mkOverride 800 pkgs.bashInteractive;
+      # Only the deployed guest should send its journal by default.
+      services.journald.upload.enable = lib.mkOverride 900 false;
     })
   ] ++ bootstrapModules);
 in

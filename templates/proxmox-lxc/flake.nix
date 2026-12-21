@@ -15,6 +15,8 @@
     # Evaluation still requires access to the pinned my-home input even when false.
     home = false;
     # Import machine-base.nixosModules.containers and machine modules here.
-    modules = [ ];
+    modules = [
+      # { services.journald.upload.enable = false; } # To opt out of journal uploads.
+    ];
   };
 }
