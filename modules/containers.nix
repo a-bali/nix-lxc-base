@@ -119,7 +119,7 @@ let
           "127.0.0.1:${toString (backendPort name app)}:${toString app.proxy.port}/tcp";
       };
       serviceConfig = {
-        Restart = mkDefault "on-failure";
+        Restart = mkDefault (if (service.Type or "") == "oneshot" then "no" else "always");
         RestartSec = mkDefault "10s";
         TimeoutStartSec = mkDefault "15min";
       } // service // lib.optionalAttrs managed {
