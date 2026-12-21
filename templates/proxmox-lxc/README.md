@@ -121,7 +121,7 @@ Create or edit your per-guest `secrets.yaml` with `sops edit secrets.yaml`. The 
 
 ## 6. Optional: Quadlet apps and LAN HTTPS
 
-Import `machine-base.nixosModules.containers` into the **deployable guest only** (not the bootstrap image), then enable `machineBase.containers`. The module uses rootful system Quadlets with nftables/Netavark and does not enable the Podman API socket. Individual apps keep their image’s user unless you specify `containerConfig.user`/`group`. Managed apps default to `noNewPrivileges = true`, `readOnly = true`, and `dropCapabilities = [ "ALL" ]`; opt out per app with `noNewPrivileges = false`, `readOnly = false`, or `dropCapabilities = [ ]`, and add needed capabilities with `addCapabilities`.
+Import `machine-base.nixosModules.containers` into the **deployable guest only** (not the bootstrap image), then enable `machineBase.containers`. The module uses rootful system Quadlets with nftables/Netavark. Individual apps keep their image’s user unless you specify `containerConfig.user`/`group`. Managed apps default to `noNewPrivileges = true`, `readOnly = true`, and `dropCapabilities = [ "ALL" ]`; opt out per app with `noNewPrivileges = false`, `readOnly = false`, or `dropCapabilities = [ ]`, and add needed capabilities with `addCapabilities`.
 
 ```nix
 machineBase.ingress.domain = "guest.example.com";
@@ -154,6 +154,8 @@ machineBase.containers = {
 - For a direct publication use native `publishPorts = [ "10.10.10.50:9443:8443/tcp" ];` (explicit IPv4 bind address). A LAN bind intentionally bypasses Caddy: Netavark DNAT traffic is allowed by the NixOS forward chain, so **do not rely on leaving the port out of `allowedTCPPorts` to block it**. Use `127.0.0.1` for guest-local access.
 - Point the app DNS names (or a wildcard DNS record) at the guest. NixOS requests an ACME DNS-01 certificate for the configured names, not a wildcard certificate. Put a zone-scoped `cloudflare_dns_token` in the guest’s encrypted `secrets.yaml` and set `sops.defaultSopsFile` to it (the template already does this). Ingress registers the secret and passes its runtime file to ACME; routes require the encrypted file. No public forwarding is needed. Caddy logs JSON requests without headers or query strings; paths remain visible. Override `services.caddy.virtualHosts."status.guest.example.com".logFormat` for apps with path credentials.
 - To proxy a native service without Podman, import `machine-base.nixosModules.ingress` and set `machineBase.ingress.routes.<label> = <port>;`; optional extra hosts go in `machineBase.ingress.aliases` as `{ host; route; mode; extraConfig; }` entries, where `route` names an existing route label and `mode` defaults to `copy`. The service must listen on guest loopback. The containers module already imports ingress.
+
+Managed Quadlets also enable the [Podman exporter](https://github.com/a-bali/nix-lxc-base#what-the-baseline-provides) by default. To turn off per-container metrics and the exporter's rootful Podman Unix socket, set `services.prometheus.exporters.podman.enable = false;`.
 
 When `machineBase.containers` is enabled, a weekly timer prunes unused Podman images created more than seven days ago. It leaves containers, volumes, and networks alone, and keeps images referenced by existing containers (including stopped ones). An older, unreferenced rollback image may need to be pulled again. Set `machineBase.containers.imagePrune.enable = false;` on guests that should retain unused images.
 

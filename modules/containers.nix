@@ -527,7 +527,17 @@ in
       dns.openFirewall = mkDefault false;
     };
     virtualisation.containers.containersConf.settings.network.firewall_driver = "nftables";
-    services.prometheus.exporters.podman.collector.enhanceMetrics = mkDefault true;
+    services.prometheus.exporters.podman = {
+      enable = mkDefault true;
+      collector.enhanceMetrics = mkDefault true;
+      openFirewall = mkDefault true;
+      # o11y scrapes over its private metrics bridge; other guests allow o11y only.
+      firewallRules = mkDefault (if cfg.networks ? metrics then ''
+        iifname "${bridge "metrics"}" tcp dport ${toString podmanExporter.port} accept comment "podman-exporter"
+      '' else ''
+        iifname "${cfg.uplink}" ip saddr 10.10.10.80 tcp dport ${toString podmanExporter.port} accept comment "podman-exporter"
+      '');
+    };
     systemd.sockets.podman = {
       wantedBy = lib.mkForce (lib.optional podmanExporter.enable "sockets.target");
       socketConfig.SocketGroup = mkIf podmanExporter.enable (lib.mkForce podmanExporter.group);
