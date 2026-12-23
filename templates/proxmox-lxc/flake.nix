@@ -17,6 +17,7 @@
     # Import machine-base.nixosModules.containers and machine modules here.
     modules = [
       # { services.journald.upload.enable = false; } # To opt out of journal uploads.
+      # { machineBase.ingress.portal.enable = false; } # To opt out of the service directory when using ingress.
     ];
   };
 }

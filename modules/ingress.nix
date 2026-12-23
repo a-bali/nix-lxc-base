@@ -15,8 +15,9 @@ let
   routeHosts = map hostname (lib.attrNames cfg.routes);
   validAliases = lib.filter (alias: builtins.hasAttr alias.route cfg.routes) cfg.aliases;
   allAliasHosts = map (alias: alias.host) cfg.aliases;
-  allHostCandidates = routeHosts ++ allAliasHosts;
-  hosts = lib.unique (routeHosts ++ map (alias: alias.host) validAliases);
+  portalHosts = lib.optional cfg.portal.enable cfg.domain;
+  allHostCandidates = routeHosts ++ allAliasHosts ++ portalHosts;
+  hosts = lib.unique (routeHosts ++ map (alias: alias.host) validAliases ++ portalHosts);
   aliasVhost = alias:
     let
       primaryHost = hostname alias.route;
@@ -45,6 +46,11 @@ in
       type = types.attrsOf types.port;
       default = { };
       description = "DNS labels mapped to HTTP ports on guest loopback. Managed containers add their routes here too.";
+    };
+    portal.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Serve a static Homer directory of the ingress routes at the bare ingress domain when routes exist.";
     };
     aliases = mkOption {
       type = types.listOf (types.submodule {
@@ -84,7 +90,7 @@ in
         }
         {
           assertion = lib.length (lib.unique allHostCandidates) == lib.length allHostCandidates;
-          message = "Ingress route and alias hostnames must be distinct.";
+          message = "Ingress route, alias, and service directory hostnames must be distinct. Set machineBase.ingress.portal.enable = false to opt out of the directory.";
         }
         {
           assertion = lib.all (port: !(builtins.elem port [ 0 80 443 ])) (lib.attrValues cfg.routes);
@@ -138,6 +144,26 @@ in
           }) cfg.routes
           // lib.listToAttrs (map (alias: lib.nameValuePair alias.host (aliasVhost alias)) validAliases);
       };
+    })
+    (mkIf (hasSecrets && cfg.portal.enable) {
+      services.homer = {
+        enable = true;
+        virtualHost = {
+          caddy.enable = true;
+          domain = cfg.domain;
+        };
+        settings = {
+          title = mkDefault cfg.domain;
+          services = mkDefault [ {
+            name = "Services";
+            items = lib.mapAttrsToList (label: _: {
+              name = label;
+              url = "https://${hostname label}/";
+            }) cfg.routes;
+          } ];
+        };
+      };
+      services.caddy.virtualHosts.${cfg.domain}.useACMEHost = certName;
     })
   ]);
 }
